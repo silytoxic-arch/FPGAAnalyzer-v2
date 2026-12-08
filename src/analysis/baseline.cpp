@@ -64,13 +64,17 @@ std::string fingerprint(std::string_view ruleId, const std::filesystem::path& fi
                         std::string_view message, std::string_view designUnit,
                         std::string_view signal) {
     std::ostringstream value;
-    value << (ruleId.starts_with("GJB10157.") ? standardRuleDisplayId(ruleId) : std::string(ruleId)) << '\n' << core::pathToGenericUtf8(absoluteNormalized(file)) << '\n'
+    const auto fileKey = file.empty()
+        ? std::string("<project>")
+        : core::pathToGenericUtf8(absoluteNormalized(file));
+    value << (ruleId.starts_with("GJB10157.") ? standardRuleDisplayId(ruleId) : std::string(ruleId)) << '\n' << fileKey << '\n'
           << message << '\n' << designUnit << '\n' << signal;
     return value.str();
 }
 
 std::filesystem::path storedPath(const std::filesystem::path& file,
                                  const std::filesystem::path& baseline) {
+    if (file.empty()) return std::filesystem::path("<project>");
     const auto absoluteFile = absoluteNormalized(file);
     const auto directory = absoluteNormalized(baseline.parent_path().empty() ?
                                                std::filesystem::path(".") : baseline.parent_path());
@@ -112,10 +116,14 @@ BaselineLoadResult loadBaseline(const std::filesystem::path& path) {
                                     ": Invalid escaped field or missing rule/path");
             continue;
         }
-        auto file = core::pathFromUtf8(decoded[2]);
-        if (file.is_relative()) file = directory / file;
+        std::filesystem::path file;
+        if (decoded[2] != "<project>") {
+            file = core::pathFromUtf8(decoded[2]);
+            if (file.is_relative()) file = directory / file;
+            file = absoluteNormalized(file);
+        }
         result.entries.push_back({std::move(decoded[0]), std::move(decoded[1]),
-                                  absoluteNormalized(file), std::move(decoded[3]),
+                                  std::move(file), std::move(decoded[3]),
                                   std::move(decoded[4]), std::move(decoded[5])});
     }
     return result;

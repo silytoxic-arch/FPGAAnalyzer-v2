@@ -65,6 +65,7 @@
 #include <vector>
 
 #include "analysis/standard_evaluator_internal.h"
+#include "core/platform_path.h"
 #include <unordered_map>
 
 namespace fpga::analysis {
@@ -826,7 +827,7 @@ standardTokensView(const core::SourceFile& source) {
     };
     if (!activeStandardEvalCache) return build();
     const StandardEvalCacheState::TokenKey key{
-        source.path().generic_string(), source.language(),
+        core::pathToGenericUtf8(source.path()), source.language(),
         source.content().size(), fnv1a64(source.content())};
     const auto found = activeStandardEvalCache->standardTokenCache.find(key);
     if (found != activeStandardEvalCache->standardTokenCache.end() &&
@@ -6642,7 +6643,7 @@ static void evaluateStandardProfile(AnalysisResult& result,
         if (!mapped && (violation.ruleId.starts_with("SYNTAX-") ||
                         violation.ruleId.starts_with("PP-"))) {
             if (profile->id == "GJB10157-2021")
-                result.errors.push_back(violation.file.string()+":"+std::to_string(violation.line)+": "+violation.message);
+                result.errors.push_back(core::pathToUtf8(violation.file)+":"+std::to_string(violation.line)+": "+violation.message);
             else standardized.push_back(violation);
         }
     }

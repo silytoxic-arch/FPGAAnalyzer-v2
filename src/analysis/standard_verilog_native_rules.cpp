@@ -1,4 +1,5 @@
 #include "analysis/standard_evaluator_internal.h"
+#include "core/platform_path.h"
 
 #include "analysis/verilog_hierarchy_lines.h"
 #include "parser/semantic_analyzer.h"
@@ -1733,7 +1734,7 @@ void checkNativeVerilogCaseOverlap(AnalysisResult& result,
                         const auto currentLocation = input.view.report(atToken.line, atToken.column);
                         const auto previousFile = previousLocation.file.lexically_normal() ==
                                 currentLocation.file.lexically_normal()
-                            ? std::string{} : previousLocation.file.generic_string() + "，";
+                            ? std::string{} : core::pathToGenericUtf8(previousLocation.file) + "，";
                         emit(result, "GJB10157.9.2.7", source, atToken.line, atToken.column,
                              "case 选择项 " + label.display + " 与先前选择项 " + previous.display +
                              "（" + previousFile + "第 " + std::to_string(previousLocation.line) +

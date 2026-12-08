@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FPGAAnalyzer VERSION 2.2.0 LANGUAGES CXX)
+project(FPGAAnalyzer VERSION 2.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,6 +14,8 @@ target_compile_definitions(fpga_build_options INTERFACE
 target_compile_options(fpga_build_options INTERFACE
     $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /utf-8>
     $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic>)
+target_link_options(fpga_build_options INTERFACE
+    $<$<CXX_COMPILER_ID:MSVC>:/STACK:8388608>)
 
 find_package(Threads REQUIRED)
 
@@ -26,6 +28,7 @@ add_library(fpga_core STATIC
     src/analysis/report_diff.cpp
     src/analysis/rule_catalog.cpp
     src/analysis/rule_localization.cpp
+    src/analysis/ruleset_io.cpp
     src/analysis/rtl_ir.cpp
     src/analysis/standard_profiles.cpp
     src/analysis/standard_evaluator.cpp
@@ -34,6 +37,7 @@ add_library(fpga_core STATIC
     src/analysis/standard_vhdl_clock_rules.cpp
     src/analysis/standard_vhdl_naming_rules.cpp
     src/analysis/waiver_store.cpp
+    src/analysis/yosys_backend.cpp
     src/core/application_info.cpp
     src/core/project.cpp
     src/database/design_database.cpp

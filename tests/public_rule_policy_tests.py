@@ -29,7 +29,9 @@ with tempfile.TemporaryDirectory()as tmp:
  run(['--severity','R-11-1=warning',source],2)
  run(['--describe-rule','GJB10157.9.2.2'],2)
  run(['--describe-rule','RTL-LATCH-INFERRED'],2)
- doc=root/'all.docx';run(['--format','docx','--output',doc,'--fail-on','none',source]);z=zipfile.ZipFile(doc);assert z.testzip()is None;xml=z.read('word/document.xml').decode();assert '问题描述'in xml and 'R-11-1'in xml and 'A-11-1'in xml and 'Line 4:'in xml
+ doc=root/'all.docx';run(['--format','docx','--output',doc,'--fail-on','none',source])
+ with zipfile.ZipFile(doc) as z:
+  assert z.testzip()is None;xml=z.read('word/document.xml').decode();assert '问题描述'in xml and 'R-11-1'in xml and 'A-11-1'in xml and 'Line 4:'in xml
  baseline=root/'issues.baseline';run(['--write-baseline',baseline,'--format','json',source]);assert 'GJB10157.'not in baseline.read_text();replayed=json.loads(run(['--baseline',baseline,'--fail-on','none','--format','json',source]));assert not replayed['violations']
  malformed=root/'bad.sv';malformed.write_text('module bad; always @ ( begin\n');broken=json.loads(run(['--fail-on','none','--format','json',malformed],2));assert broken['errors']and all(re.fullmatch('[RA]-[0-9]+-[0-9]+',v['ruleId'])for v in broken['violations'])
 print('Public identifiers, fixed grades, all report surfaces, baseline and diagnostics passed.')

@@ -1,4 +1,5 @@
 #include "parser/design_parser.h"
+#include "core/platform_path.h"
 
 #include <algorithm>
 #include <array>
@@ -1223,7 +1224,7 @@ namespace {
 thread_local ParseCacheState* activeParseCache = nullptr;
 
 SourceCacheKey makeCacheKey(const core::SourceFile& source) {
-    return {source.path().generic_string(), source.language(),
+    return {core::pathToGenericUtf8(source.path()), source.language(),
             source.content().size(), hashContent(source.content())};
 }
 

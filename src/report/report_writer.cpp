@@ -1170,29 +1170,13 @@ void writeHtml(const analysis::AnalysisResult& result, std::ostream& output) {
         }
         output << "</tbody></table></div>";
     }
-    if (!result.cdcCrossings.empty()) {
-        output << "<h2>跨时钟域 (CDC) 交互矩阵</h2><div class=\"panel\"><table><thead><tr>"
-                  "<th>模块</th><th>源时钟</th><th>目标时钟</th><th>信号</th><th>状态</th><th>位置</th>"
-                  "</tr></thead><tbody>";
-        for (const auto& c : result.cdcCrossings) {
-            output << "<tr><td><code>"; htmlText(output, c.moduleName);
-            output << "</code></td><td><code>"; htmlText(output, c.sourceClock);
-            output << "</code></td><td><code>"; htmlText(output, c.destinationClock);
-            output << "</code></td><td><code>"; htmlText(output, c.signalName);
-            output << "</code></td><td><code>"; htmlText(output, c.status);
-            output << "</code></td><td><code>"; htmlText(output, core::pathToGenericUtf8(c.location.file));
-            output << ':' << c.location.line << "</code></td></tr>";
-        }
-        output << "</tbody></table></div>";
-    }
     if (!result.moduleMetrics.empty()) {
         output << "<h2>模块复杂度与风险热力表</h2><div class=\"panel\"><table><thead><tr>"
                   "<th>模块</th><th>寄存器数</th><th>组合赋值</th><th>时钟域</th><th>复位域</th>"
-                  "<th>子实例</th><th>状态机</th><th>最大分支深度</th><th>CDC 风险</th>"
+                  "<th>子实例</th><th>状态机</th><th>最大分支深度</th>"
                   "</tr></thead><tbody>";
         for (const auto& m : result.moduleMetrics) {
             const char* depthCls = m.maxBranchDepth >= 5 ? "error" : (m.maxBranchDepth >= 4 ? "warning" : "");
-            const char* cdcCls = m.cdcRiskCount > 0 ? "error" : "";
             output << "<tr><td><code>"; htmlText(output, m.moduleName);
             output << "</code></td><td>" << m.registerCount
                    << "</td><td>" << m.combAssignCount
@@ -1201,7 +1185,6 @@ void writeHtml(const analysis::AnalysisResult& result, std::ostream& output) {
                    << "</td><td>" << m.instanceCount
                    << "</td><td>" << m.fsmCount
                    << "</td><td class=\"" << depthCls << "\">" << m.maxBranchDepth
-                   << "</td><td class=\"" << cdcCls << "\">" << m.cdcRiskCount
                    << "</td></tr>";
         }
         output << "</tbody></table></div>";
@@ -1623,6 +1606,86 @@ std::string renderHierarchySvg(const analysis::AnalysisResult& result, bool dark
     svg << "<text x=\"14\" y=\"" << (canvasH - 10.0) << "\" font-size=\"10\" fill=\"" << muted
         << "\">图例：绿框=顶层模块  蓝框=工程子模块  虚线灰框=外部 IP / 原语</text></svg>";
     return svg.str();
+}
+
+std::string renderHierarchyXml(const analysis::AnalysisResult& result) {
+    auto xmlEsc = [](std::string_view s) {
+        std::string out;
+        out.reserve(s.size());
+        for (char c : s) {
+            switch (c) {
+            case '&': out += "&amp;"; break;
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
+            case '"': out += "&quot;"; break;
+            default: out.push_back(c); break;
+            }
+        }
+        return out;
+    };
+
+    std::unordered_map<std::string, const parser::DesignUnitInfo*> unitByName;
+    for (const auto& u : result.structure) unitByName[u.name] = &u;
+
+    std::ostringstream xml;
+    xml << "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+        << "<DesignHierarchy units=\"" << result.structure.size() << "\">\n";
+
+    std::function<void(const parser::DesignUnitInfo&, const std::string&, int, std::set<std::string>&)>
+    writeUnit = [&](const parser::DesignUnitInfo& u, const std::string& instName, int depth,
+                    std::set<std::string>& stack) {
+        const std::string indent(static_cast<std::size_t>(depth) * 2, ' ');
+        xml << indent << "<Module celltype=\"" << xmlEsc(u.name) << "\" instancename=\""
+            << xmlEsc(instName) << "\" whitebox=\"true\" blackbox=\"false\" srcfile=\""
+            << xmlEsc(core::pathToGenericUtf8(u.location.file)) << ":" << u.location.line
+            << "\" ports=\"" << u.ports.size() << "\" clocks=\"" << u.clocks.size()
+            << "\" resets=\"" << u.resets.size() << "\">\n";
+        for (const auto& clk : u.clocks) {
+            xml << indent << "  <Clock signal=\"" << xmlEsc(clk.signal)
+                << "\" line=\"" << clk.location.line << "\"/>\n";
+        }
+        for (const auto& rst : u.resets) {
+            xml << indent << "  <Reset signal=\"" << xmlEsc(rst.signal)
+                << "\" async=\"" << (rst.asynchronous ? "true" : "false")
+                << "\" activeHigh=\"" << (rst.activeHigh ? "true" : "false")
+                << "\" line=\"" << rst.location.line << "\"/>\n";
+        }
+        if (stack.insert(u.name).second) {
+            for (const auto& inst : u.instances) {
+                if (inst.resolved && !inst.external) {
+                    if (const auto it = unitByName.find(inst.target); it != unitByName.end()) {
+                        writeUnit(*it->second, inst.name, depth + 1, stack);
+                        continue;
+                    }
+                }
+                const bool isBb = inst.external;
+                xml << indent << "  <Instance celltype=\"" << xmlEsc(inst.target)
+                    << "\" instancename=\"" << xmlEsc(inst.name)
+                    << "\" whitebox=\"false\" blackbox=\"" << (isBb ? "true" : "false")
+                    << "\" unresolved=\"" << (!inst.resolved ? "true" : "false")
+                    << "\" position=\"" << xmlEsc(core::pathToGenericUtf8(inst.location.file))
+                    << ":" << inst.location.line << "\"/>\n";
+            }
+            stack.erase(u.name);
+        }
+        xml << indent << "</Module>\n";
+    };
+
+    std::size_t emittedTops = 0;
+    for (const auto& u : result.structure) {
+        if (!u.topLevel) continue;
+        std::set<std::string> stack;
+        writeUnit(u, u.name, 1, stack);
+        ++emittedTops;
+    }
+    if (emittedTops == 0) {
+        for (const auto& u : result.structure) {
+            std::set<std::string> stack;
+            writeUnit(u, u.name, 1, stack);
+        }
+    }
+    xml << "</DesignHierarchy>\n";
+    return xml.str();
 }
 
 } // namespace fpga::report
