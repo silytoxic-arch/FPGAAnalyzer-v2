@@ -411,7 +411,7 @@ std::string nativeVerilogFileStem(const std::filesystem::path& path) {
     // after the last slash and before the last dot.  A dot preceding the last
     // slash does not delimit the filename; a leading filename dot yields an
     // empty stem.  This intentionally does not use host filesystem semantics.
-    auto normalized = path.string();
+    auto normalized = core::pathToUtf8(path);
     std::ranges::replace(normalized, '\\', '/');
     const auto slash = normalized.rfind('/');
     const auto begin = slash == std::string::npos ? 0 : slash + 1;

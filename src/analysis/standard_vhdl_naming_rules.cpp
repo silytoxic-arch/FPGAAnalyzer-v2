@@ -1,4 +1,5 @@
 #include "analysis/standard_evaluator_internal.h"
+#include "core/platform_path.h"
 #include "analysis/rtl_ir.h"
 #include "analysis/verilog_naming_declarations.h"
 #include "analysis/verilog_header_policy.h"
@@ -525,11 +526,12 @@ void checkVhdlConstantAndDesignUnitNames(AnalysisResult& result,
             lower(tokens[i + 2].text) == "is") {
             reportSuffix(i + 1, "GJB9765.4.5.f.4", "_ent", "实体");
             const auto expected = tokens[i + 1].text + ".vhd";
-            if (source.path().filename().string() != expected)
+            const auto actualFile = core::pathToUtf8(source.path().filename());
+            if (actualFile != expected)
                 emit(result, "GJB9765.4.5.f.5", source, tokens[i + 1].line,
                      tokens[i + 1].column,
                      "实体声明文件名应为 " + expected + "，当前为：" +
-                     source.path().filename().string());
+                     actualFile);
             continue;
         }
         if (word == "architecture" && (i == 0 || lower(tokens[i - 1].text) != "end") &&
@@ -552,7 +554,7 @@ void checkVhdlConstantAndDesignUnitNames(AnalysisResult& result,
         const auto declaration = packageDeclarations.find(name);
         if ((declarationWithBody || referencedByUse) &&
             declaration != packageDeclarations.end() &&
-            source.path().stem().string() != tokens[declaration->second].text)
+            core::pathToUtf8(source.path().stem()) != tokens[declaration->second].text)
             emit(result, "GJB9765.4.5.f.9", source,
                  tokens[declaration->second].line, tokens[declaration->second].column,
                  "包声明文件基名应与包名一致：" + tokens[declaration->second].text);
@@ -562,11 +564,12 @@ void checkVhdlConstantAndDesignUnitNames(AnalysisResult& result,
         // with a matching package declaration before checking _body.vhd.
         if (packageDeclarations.contains(name)) continue;
         const auto expected = lower(tokens[index].text) + "_body.vhd";
-        if (lower(source.path().filename().string()) != expected)
+        const auto actualBodyFile = core::pathToUtf8(source.path().filename());
+        if (lower(actualBodyFile) != expected)
             emit(result, "GJB9765.4.5.f.10", source, tokens[index].line,
                  tokens[index].column,
                  "包体文件名应为 " + tokens[index].text + "_body.vhd，当前为：" +
-                 source.path().filename().string());
+                 actualBodyFile);
     }
 }
 

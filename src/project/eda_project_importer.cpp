@@ -40,13 +40,13 @@ std::string unquote(std::string_view s) {
 }
 
 bool isHdlExtension(const std::filesystem::path& p) {
-    const auto ext = lowerAscii(p.extension().string());
+    const auto ext = lowerAscii(core::pathToUtf8(p.extension()));
     return ext == ".v" || ext == ".vh" || ext == ".sv" || ext == ".svh" ||
            ext == ".vhd" || ext == ".vhdl";
 }
 
 bool isConstraintExtension(const std::filesystem::path& p) {
-    const auto ext = lowerAscii(p.extension().string());
+    const auto ext = lowerAscii(core::pathToUtf8(p.extension()));
     return ext == ".xdc" || ext == ".sdc" || ext == ".ucf";
 }
 
