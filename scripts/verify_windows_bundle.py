@@ -19,7 +19,6 @@ REQUIRED_QT_DLLS = [
     "Qt6Core.dll",
     "Qt6Gui.dll",
     "Qt6Widgets.dll",
-    "Qt6Concurrent.dll",
     "Qt6Svg.dll",
 ]
 
