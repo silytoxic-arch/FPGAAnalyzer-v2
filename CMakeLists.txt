@@ -14,8 +14,9 @@ target_compile_definitions(fpga_build_options INTERFACE
 target_compile_options(fpga_build_options INTERFACE
     $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /utf-8>
     $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic>)
-target_link_options(fpga_build_options INTERFACE
-    $<$<CXX_COMPILER_ID:MSVC>:/STACK:8388608>)
+if(MSVC)
+    target_link_options(fpga_build_options INTERFACE /STACK:8388608)
+endif()
 
 find_package(Threads REQUIRED)
 
