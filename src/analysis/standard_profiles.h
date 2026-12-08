@@ -53,6 +53,7 @@ struct StandardRuleBinding {
 [[nodiscard]] std::span<const StandardProfile> standardProfiles() noexcept;
 [[nodiscard]] std::optional<StandardProfile> findStandardProfile(std::string_view id) noexcept;
 [[nodiscard]] std::span<const StandardRuleEntry> standardRuleInventory() noexcept;
+[[nodiscard]] std::optional<StandardRuleEntry> findStandardRule(std::string_view clauseId) noexcept;
 [[nodiscard]] std::span<const StandardRuleDetail> standardRuleDetails() noexcept;
 // Public-facing identifier used by the GUI and exported reports.  The full
 // GJB clause remains the internal compatibility key and traceability field.
@@ -60,6 +61,7 @@ struct StandardRuleBinding {
 // GJB10157.5.2.1 -> R-2-1. Public IDs are unique within a standard profile;
 // the full GJB clause remains the unambiguous cross-profile traceability key.
 [[nodiscard]] std::string standardRuleDisplayId(std::string_view clauseId);
+[[nodiscard]] std::string_view standardRuleFactLayer(std::string_view clauseId) noexcept;
 [[nodiscard]] std::optional<StandardRuleDetail> findStandardRuleDetail(std::string_view clauseId) noexcept;
 [[nodiscard]] std::optional<StandardRuleDetail> findStandardRuleDetail(
     std::string_view standardId, std::string_view ruleId) noexcept;
@@ -67,6 +69,8 @@ struct StandardRuleBinding {
 [[nodiscard]] const StandardRuleExample* findStandardRuleExample(std::string_view clauseId) noexcept;
 [[nodiscard]] const StandardRuleExample* findStandardRuleExample(
     std::string_view standardId, std::string_view ruleId) noexcept;
+[[nodiscard]] std::pair<std::string_view, std::string_view>
+findStandardRuleCodeSnippets(std::string_view clauseId) noexcept;
 [[nodiscard]] std::span<const StandardRuleBinding> standardRuleBindings() noexcept;
 [[nodiscard]] std::string_view standardCoverageName(StandardCoverage coverage) noexcept;
 [[nodiscard]] std::string_view standardAssessmentModeName(StandardAssessmentMode mode) noexcept;

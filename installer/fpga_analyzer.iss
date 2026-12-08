@@ -3,7 +3,7 @@
 ;   iscc /DAppVersion=2.2.0 /DSourceDir=..\releases\FPGA-HDL-Static-Analyzer-2.2.0-Windows-x64 /DOutputDir=..\releases installer\fpga_analyzer.iss
 
 #ifndef AppVersion
-  #define AppVersion "2.2.0"
+  #define AppVersion "2.3.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\releases\FPGA-HDL-Static-Analyzer-" + AppVersion + "-Windows-x64"

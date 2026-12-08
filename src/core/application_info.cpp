@@ -2,7 +2,7 @@
 
 namespace fpga {
 ApplicationInfo application_info() noexcept {
-    return {"FPGA HDL Static Analyzer", "2.2.0",
+    return {"FPGA HDL Static Analyzer", "2.3.0",
             "GJB10157 / GJB9765 HDL 静态分析与编码规则检查平台"};
 }
 } // namespace fpga

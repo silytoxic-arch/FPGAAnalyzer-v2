@@ -9,6 +9,7 @@
 #include "analysis/rule_localization.h"
 #include "analysis/standard_profiles.h"
 #include "analysis/waiver_store.h"
+#include "analysis/yosys_backend.h"
 #include "core/application_info.h"
 #include "project/config_file.h"
 #include "project/eda_project_importer.h"
@@ -411,6 +412,10 @@ analysis::AnalysisResult analyzeProject(const QString& projectPath, const QStrin
     }
     options.mandatoryOnly = overrides.mandatoryOnly;
     options.enableIncrementalCache = overrides.enableIncrementalCache;
+    options.enableYosysBackend = overrides.enableYosysBackend;
+    if (!overrides.severityOverrides.empty()) {
+        options.severityOverrides = overrides.severityOverrides;
+    }
     std::optional<std::filesystem::path> waiversFile;
     if (!overrides.waiversPath.trimmed().isEmpty()) {
         auto wpath = filesystemPath(overrides.waiversPath.trimmed());
@@ -570,7 +575,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     compareReportAction_->setEnabled(false);
 
     auto* viewMenu = menuBar()->addMenu(tr("视图(&V)"));
-    designInsightsAction_ = viewMenu->addAction(tr("CDC 矩阵与 FSM 状态图…"));
+    designInsightsAction_ = viewMenu->addAction(tr("设计可视化与 FSM 状态图…"));
     designInsightsAction_->setObjectName("designInsightsAction");
     designInsightsAction_->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+D")));
     designInsightsAction_->setEnabled(false);
@@ -625,6 +630,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     nav->addSpacing(24);
     auto* hierarchyCaption = new QLabel(tr("设计层次"), navigation);
     hierarchyCaption->setObjectName("caption");
+    projectTree_->setFocusPolicy(Qt::NoFocus);
+    projectTree_->setIndentation(16);
     projectTree_->setToolTip(tr("双击设计节点打开源文件。"));
     nav->addWidget(hierarchyCaption);
     nav->addWidget(projectTree_, 1);
@@ -684,7 +691,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         connect(settingsButton,&QPushButton::clicked,this,&MainWindow::showAnalysisSettings);
         heading->addWidget(settingsButton);
         if (page == 0) {
-            auto* insightsBtn = new QPushButton(tr("CDC / FSM 视图"), widget);
+            auto* insightsBtn = new QPushButton(tr("设计视图"), widget);
             insightsBtn->setObjectName("designInsightsButton");
             insightsBtn->setEnabled(false);
             connect(designInsightsAction_, &QAction::changed, insightsBtn,
@@ -723,7 +730,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             auto* editorPanel = panel(tr("源码预览"), sourceEditor_);
             editorPanel->setObjectName("codePanel");
             sourceTitle_ = editorPanel->findChild<QLabel*>();
-            sourceTabs_=new QTabBar(editorPanel);sourceTabs_->setObjectName("sourceTabs");sourceTabs_->setDrawBase(false);sourceTabs_->setExpanding(false);sourceTabs_->setUsesScrollButtons(true);
+            sourceTabs_=new QTabBar(editorPanel);sourceTabs_->setObjectName("sourceTabs");sourceTabs_->setDrawBase(false);sourceTabs_->setExpanding(false);sourceTabs_->setUsesScrollButtons(true);sourceTabs_->setVisible(false);
             static_cast<QVBoxLayout*>(editorPanel->layout())->insertWidget(1,sourceTabs_);
             connect(sourceTabs_,&QTabBar::currentChanged,this,[this](int tab){if(tab>=0)loadSourceLocation(sourceTabs_->tabData(tab).toString(),1);});
             auto* editorSplitter = new QSplitter(Qt::Horizontal);
@@ -744,11 +751,17 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             auto* problemsTitle = new QLabel(tr("问题列表"), problemsPanel);
             problemsTitle->setMargin(12);
             problemsLayout->addWidget(problemsTitle);
-            auto* filters=new QHBoxLayout;filters->setContentsMargins(10,6,10,6);filters->setSpacing(4);
+            auto* filters=new QHBoxLayout;filters->setContentsMargins(10,8,10,8);filters->setSpacing(6);
+            auto* segFrame = new QFrame(problemsPanel);
+            segFrame->setObjectName("severitySegmentedBar");
+            auto* segLay = new QHBoxLayout(segFrame);
+            segLay->setContentsMargins(3, 3, 3, 3);
+            segLay->setSpacing(2);
             auto* filterGroup=new QButtonGroup(this);
             const std::array filterNames{tr("全部"),tr("错误"),tr("警告"),tr("建议")};
-            for(int i=0;i<4;++i){auto* button=new QPushButton(filterNames[i]);button->setCheckable(true);button->setProperty("filter",true);button->setObjectName(QStringLiteral("severityFilter%1").arg(i));filterButtons_[i]=button;filterGroup->addButton(button,i);filters->addWidget(button);connect(button,&QPushButton::clicked,this,[this,i]{severityFilter_=i;filterProblems();});}
+            for(int i=0;i<4;++i){auto* button=new QPushButton(filterNames[i],segFrame);button->setCheckable(true);button->setProperty("filter",true);button->setObjectName(QStringLiteral("severityFilter%1").arg(i));filterButtons_[i]=button;filterGroup->addButton(button,i);segLay->addWidget(button);connect(button,&QPushButton::clicked,this,[this,i]{severityFilter_=i;filterProblems();});}
             filterButtons_[0]->setChecked(true);
+            filters->addWidget(segFrame);
             auto* checkVisible=new QPushButton(tr("勾选可见"));checkVisible->setObjectName("checkVisibleProblems");filters->addWidget(checkVisible);
             connect(checkVisible,&QPushButton::clicked,this,[this]{const QSignalBlocker block(problemsTable_);for(int row=0;row<problemsTable_->rowCount();++row)if(!problemsTable_->isRowHidden(row))if(auto* cell=problemsTable_->item(row,0))cell->setCheckState(Qt::Checked);updateCheckedProblems();});
             auto* clearChecked=new QPushButton(tr("清空勾选"));clearChecked->setObjectName("clearCheckedProblems");filters->addWidget(clearChecked);
@@ -886,8 +899,8 @@ void MainWindow::applyAppearance(int mode) {
     if(mode==0)dark=QApplication::palette().color(QPalette::Window).lightness()<128;
 #endif
     QPalette colors=palette();
-    const QColor ink(dark?"#f5f5f7":"#1d1d1f"),surface(dark?"#1c1c1e":"#ffffff"),selection(dark?"#173653":"#eaf2ff"),accent(dark?"#72b7ff":"#0066cc");
-    colors.setColor(QPalette::Window,QColor(dark?"#111113":"#f5f5f7"));colors.setColor(QPalette::WindowText,ink);colors.setColor(QPalette::Text,ink);colors.setColor(QPalette::ButtonText,ink);colors.setColor(QPalette::Base,surface);colors.setColor(QPalette::Button,surface);colors.setColor(QPalette::AlternateBase,QColor(dark?"#242427":"#f1f2f5"));colors.setColor(QPalette::Highlight,accent);colors.setColor(QPalette::HighlightedText,dark?QColor("#111113"):QColor("#ffffff"));colors.setColor(QPalette::ToolTipBase,surface);colors.setColor(QPalette::ToolTipText,ink);
+    const QColor ink(dark?"#F2F4F8":"#1A1D24"),surface(dark?"#1E212A":"#FFFFFF"),selection(dark?"#1B3554":"#E7F2FE"),accent(dark?"#4DA3FF":"#0071E3");
+    colors.setColor(QPalette::Window,QColor(dark?"#13151A":"#F4F5F8"));colors.setColor(QPalette::WindowText,ink);colors.setColor(QPalette::Text,ink);colors.setColor(QPalette::ButtonText,ink);colors.setColor(QPalette::Base,surface);colors.setColor(QPalette::Button,surface);colors.setColor(QPalette::AlternateBase,QColor(dark?"#252934":"#F5F6FA"));colors.setColor(QPalette::Highlight,accent);colors.setColor(QPalette::HighlightedText,dark?QColor("#13151A"):QColor("#FFFFFF"));colors.setColor(QPalette::ToolTipBase,surface);colors.setColor(QPalette::ToolTipText,ink);
     setPalette(colors);setStyleSheet(studioStyleSheet(dark));
     applyNativeWindowTheme(this, dark);
     for (auto* dlg : findChildren<QDialog*>()) {
@@ -971,6 +984,7 @@ void MainWindow::showAnalysisSettings() {
     fsmLabel->setObjectName("caption");
     auto* fsmBox = new QComboBox(dialog);
     fsmBox->setObjectName("fsmPrioritySelector");
+    polishRoundedComboPopup(fsmBox);
     fsmBox->addItem(tr("未指定"), static_cast<int>(analysis::FsmOptimizationPriority::Unspecified));
     fsmBox->addItem(tr("面积优先"), static_cast<int>(analysis::FsmOptimizationPriority::Area));
     fsmBox->addItem(tr("速度优先"), static_cast<int>(analysis::FsmOptimizationPriority::Speed));
@@ -985,6 +999,7 @@ void MainWindow::showAnalysisSettings() {
     techLabel->setObjectName("caption");
     auto* techBox = new QComboBox(dialog);
     techBox->setObjectName("fpgaTechSelector");
+    polishRoundedComboPopup(techBox);
     techBox->addItem(tr("未指定"), static_cast<int>(analysis::FpgaTechnology::Unspecified));
     techBox->addItem(tr("SRAM"), static_cast<int>(analysis::FpgaTechnology::Sram));
     techBox->addItem(tr("非 SRAM"), static_cast<int>(analysis::FpgaTechnology::NonSram));
@@ -999,6 +1014,7 @@ void MainWindow::showAnalysisSettings() {
     initLabel->setObjectName("caption");
     auto* initBox = new QComboBox(dialog);
     initBox->setObjectName("initialBlocksSelector");
+    polishRoundedComboPopup(initBox);
     initBox->addItem(tr("未指定"), -1);
     initBox->addItem(tr("接受"), 1);
     initBox->addItem(tr("忽略"), 0);
@@ -1013,6 +1029,13 @@ void MainWindow::showAnalysisSettings() {
     auto* info=new QCheckBox(tr("显示建议及提示级问题"),formContainer);info->setObjectName("showInfoCheckbox");info->setChecked(showInfo_);layout->addWidget(info);
     auto* mandatoryCheck=new QCheckBox(tr("仅强制要求（R 类）门禁检查 (--mandatory-only)"),formContainer);mandatoryCheck->setObjectName("mandatoryOnlyCheckbox");mandatoryCheck->setChecked(projectOverrides_.mandatoryOnly);mandatoryCheck->setEnabled(!analysisWatcher_.isRunning());layout->addWidget(mandatoryCheck);
     auto* cacheCheck=new QCheckBox(tr("启用文件级增量分析缓存"),formContainer);cacheCheck->setObjectName("incrementalCacheCheckbox");cacheCheck->setChecked(projectOverrides_.enableIncrementalCache);cacheCheck->setEnabled(!analysisWatcher_.isRunning());layout->addWidget(cacheCheck);
+    auto* yosysCheck = new QCheckBox(
+        tr("启用内置 RTLIL 综合细化校验（默认开启，精确校验锁存器/细化位宽/组合环路/多驱动）"),
+        formContainer);
+    yosysCheck->setObjectName("yosysBackendCheckbox");
+    yosysCheck->setChecked(projectOverrides_.enableYosysBackend);
+    yosysCheck->setEnabled(!analysisWatcher_.isRunning());
+    layout->addWidget(yosysCheck);
     layout->addStretch();
     scrollArea->setWidget(formContainer);
     outerLayout->addWidget(scrollArea, 1);
@@ -1065,8 +1088,8 @@ void MainWindow::showAnalysisSettings() {
         }
     });
     connect(cancel,&QPushButton::clicked,dialog,&QDialog::reject);
-    connect(save,&QPushButton::clicked,dialog,[this,dialog,choice,info,mandatoryCheck,cacheCheck,topModuleEdit,includeDirsEdit,definesEdit,blackBoxesEdit,disabledRulesEdit,constraintsEdit,waiversEdit,fsmBox,techBox,initBox]{
-        GuiProjectOverrides updated;
+    connect(save,&QPushButton::clicked,dialog,[this,dialog,choice,info,mandatoryCheck,cacheCheck,yosysCheck,topModuleEdit,includeDirsEdit,definesEdit,blackBoxesEdit,disabledRulesEdit,constraintsEdit,waiversEdit,fsmBox,techBox,initBox]{
+        GuiProjectOverrides updated = projectOverrides_;
         updated.topModule = topModuleEdit->text().trimmed();
         updated.includeDirs = includeDirsEdit->text().trimmed();
         updated.defines = definesEdit->text().trimmed();
@@ -1076,9 +1099,11 @@ void MainWindow::showAnalysisSettings() {
         updated.waiversPath = waiversEdit->text().trimmed();
         updated.mandatoryOnly = mandatoryCheck->isChecked();
         updated.enableIncrementalCache = cacheCheck->isChecked();
+        updated.enableYosysBackend = yosysCheck->isChecked();
         updated.fsmPriority = static_cast<analysis::FsmOptimizationPriority>(fsmBox->currentData().toInt());
         updated.fpgaTechnology = static_cast<analysis::FpgaTechnology>(techBox->currentData().toInt());
         const int initChoice = initBox->currentData().toInt();
+        updated.acceptInitialBlocks.reset();
         if (initChoice == 1) updated.acceptInitialBlocks = true;
         else if (initChoice == 0) updated.acceptInitialBlocks = false;
         const bool overridesChanged = !(updated == projectOverrides_);
@@ -1267,7 +1292,7 @@ void MainWindow::populateResult() {
         }
     };
     const auto& statistics = lastResult_->lineStatistics;
-    {const QSignalBlocker block(sourceTabs_);while(sourceTabs_->count())sourceTabs_->removeTab(0);for(const auto& file:statistics.files){const auto path=displayPath(file.file);const int tab=sourceTabs_->addTab(QFileInfo(path).fileName());sourceTabs_->setTabData(tab,path);sourceTabs_->setTabToolTip(tab,path);}}
+    {const QSignalBlocker block(sourceTabs_);while(sourceTabs_->count())sourceTabs_->removeTab(0);for(const auto& file:statistics.files){const auto path=displayPath(file.file);const int tab=sourceTabs_->addTab(QFileInfo(path).fileName());sourceTabs_->setTabData(tab,path);sourceTabs_->setTabToolTip(tab,path);}sourceTabs_->setVisible(sourceTabs_->count()>0);}
     std::size_t instances = 0, warnings = 0, infos = 0;
     for (const auto& unit : lastResult_->structure) instances += unit.instances.size();
     for (const auto& issue : lastResult_->violations) {
@@ -1277,6 +1302,13 @@ void MainWindow::populateResult() {
     const std::array counts{statistics.files.size(), instances, warnings, infos,
         statistics.total.total, statistics.total.code, statistics.total.comment, statistics.total.blank};
     for (int i = 0; i < 8; ++i) metricValues_[i]->setText(QLocale().toString(static_cast<qulonglong>(counts[i])));
+    const bool isDarkNow = palette().color(QPalette::Window).lightness() < 128;
+    metricValues_[2]->setStyleSheet(warnings > 0
+        ? QStringLiteral("color: %1;").arg(isDarkNow ? "#FF6961" : "#D92D20")
+        : QStringLiteral("color: %1;").arg(isDarkNow ? "#32D74B" : "#067647"));
+    metricValues_[3]->setStyleSheet(infos > 0
+        ? QStringLiteral("color: %1;").arg(isDarkNow ? "#4DA3FF" : "#0071E3")
+        : QString());
     metricNotes_[0]->setText(tr("%1 个设计单元").arg(lastResult_->structure.size()));
     metricNotes_[1]->setText(tr("设计单元间实例关系"));
     metricNotes_[2]->setText(tr("需要优先检查"));
@@ -1375,21 +1407,6 @@ void MainWindow::populateResult() {
             child->setData(0, FilePathRole, processFile);
             child->setData(0, LineRole, static_cast<qulonglong>(process.location.line));
         }
-        for (const auto& synchronizer : unit.cdcSynchronizers) {
-            const auto synchronizerFile = displayPath(synchronizer.location.file);
-            auto* child = new QTreeWidgetItem(item, {
-                tr("CDC 同步器：%1").arg(
-                    QString::fromStdString(synchronizer.sourceSignal)),
-                tr("%1 → %2; %3 %4")
-                    .arg(QString::fromStdString(synchronizer.firstStage),
-                         QString::fromStdString(synchronizer.secondStage),
-                         QString::fromStdString(synchronizer.destinationClock),
-                         synchronizer.risingEdge ? tr("上升沿") : tr("下降沿")),
-                tr("%1:%2").arg(synchronizerFile).arg(synchronizer.location.line)});
-            child->setData(0, FilePathRole, synchronizerFile);
-            child->setData(0, LineRole,
-                           static_cast<qulonglong>(synchronizer.location.line));
-        }
         for (const auto& instance : unit.instances) {
             const auto instanceFile = displayPath(instance.location.file);
             const auto state = instance.external ? tr("外部单元") :
@@ -1476,18 +1493,20 @@ void MainWindow::populateResult() {
     if(sourceTabs_->count()>0&&pages_->currentIndex()==0)loadSourceLocation(sourceTabs_->tabData(0).toString(),1);
     QString standardStatus;
     if (!lastResult_->standardId.empty()) {
-        std::size_t passed = 0, violated = 0, project = 0, manual = 0;
+        std::size_t autoClean = 0, violated = 0, project = 0;
         for (const auto& assessment : lastResult_->standardAssessments) {
             switch (assessment.state) {
-            case analysis::StandardRuleState::Passed: ++passed; break;
             case analysis::StandardRuleState::Violated: ++violated; break;
             case analysis::StandardRuleState::ProjectContextRequired: ++project; break;
-            case analysis::StandardRuleState::ManualReviewRequired: ++manual; break;
+            case analysis::StandardRuleState::Passed:
+            case analysis::StandardRuleState::ManualReviewRequired: ++autoClean; break;
             }
         }
-        standardStatus = tr("；规则评估 %1 条（未检出 %2、违反 %3、工程复核 %4、人工复核 %5；未检出不代表合规）")
-            .arg(lastResult_->standardAssessments.size()).arg(passed).arg(violated)
-            .arg(project).arg(manual);
+        standardStatus = tr("；规则评估 %1 条（已自动扫描未检出违规 %2、违反 %3、工程上下文复核 %4；未检出不代表人工终审免责）")
+            .arg(lastResult_->standardAssessments.size()).arg(autoClean).arg(violated).arg(project);
+        if (lastResult_->yosysBackendExecuted) {
+            standardStatus += tr(" · RTLIL 细化校验已启用");
+        }
     }
     statusBar()->showMessage(tr("已分析 %1 个文件 — %2 个设计单元，%3 个问题（严重：%4 错误：%5 警告：%6 提示：%7），已豁免 %8，基线命中 %9%10")
         .arg(lastResult_->filesAnalyzed).arg(lastResult_->designUnits)
@@ -1501,10 +1520,12 @@ void MainWindow::showRuleTreeDialog() {
     if (analysisWatcher_.isRunning()) return;
     const auto stdId = standardSelector_->currentData().toString();
     const auto currentDisabled = splitListField(projectOverrides_.disabledRules, true);
-    RuleTreeDialog dialog(stdId, currentDisabled, projectOverrides_.mandatoryOnly, this);
+    RuleTreeDialog dialog(stdId, currentDisabled, projectOverrides_.mandatoryOnly,
+                          projectOverrides_.severityOverrides, this);
     if (dialog.exec() != QDialog::Accepted) return;
     projectOverrides_.disabledRules = dialog.disabledRules().join(QStringLiteral(", "));
     projectOverrides_.mandatoryOnly = dialog.mandatoryOnly();
+    projectOverrides_.severityOverrides = dialog.severityOverrides();
     if (!projectPath_.isEmpty()) runAnalysis();
 }
 
@@ -1599,6 +1620,7 @@ void MainWindow::showProblemContextMenu(const QPoint& pos) {
     if (!idx.isValid()) return;
     const int row = idx.row();
     QMenu menu(this);
+    polishRoundedMenuPopup(&menu);
     auto* jumpAct = menu.addAction(tr("跳转到源码位置"));
     auto* copyAct = menu.addAction(tr("复制问题详情到剪贴板"));
     auto* waiveAct = menu.addAction(tr("添加结构化豁免（记录理由与审批人）…"));
@@ -1730,8 +1752,17 @@ void MainWindow::showViolation(int row) {
         if (violation.signal) parts.push_back(tr("信号：%1").arg(QString::fromStdString(*violation.signal)));
         contextLine = QStringLiteral("\n\n上下文\n") + parts.join(QStringLiteral(" · "));
     }
+    QString exampleBlock;
+    const auto factLayer = analysis::standardRuleFactLayer(violation.ruleId);
+    const auto [badCode, goodCode] = analysis::findStandardRuleCodeSnippets(violation.ruleId);
+    if (!badCode.empty() && !goodCode.empty()) {
+        exampleBlock = tr("\n\n正反例参考（检测层次：%1）\n[违规示例]\n%2\n\n[合规示例]\n%3")
+            .arg(QString::fromUtf8(factLayer.data(), static_cast<int>(factLayer.size())))
+            .arg(QString::fromUtf8(badCode.data(), static_cast<int>(badCode.size())))
+            .arg(QString::fromUtf8(goodCode.data(), static_cast<int>(goodCode.size())));
+    }
     violationDetails_->setPlainText(
-        tr("%1［%2］\n\n%8\n\n分析依据\n%3\n\n修改建议\n%4%9\n\n位置\n%5:%6:%7")
+        tr("%1［%2］\n\n%8\n\n分析依据（%10）\n%3\n\n修改建议\n%4%9%11\n\n位置\n%5:%6:%7")
             .arg(QString::fromStdString(analysis::standardRuleDisplayId(violation.ruleId)))
             .arg(severityText(violation.severity))
             .arg(chineseRuleSummary(violation.ruleId))
@@ -1739,7 +1770,9 @@ void MainWindow::showViolation(int row) {
             .arg(displayPath(violation.file))
             .arg(violation.line).arg(violation.column)
             .arg(QString::fromStdString(violation.message))
-            .arg(contextLine));
+            .arg(contextLine)
+            .arg(QString::fromUtf8(factLayer.data(), static_cast<int>(factLayer.size())))
+            .arg(exampleBlock));
     if(!violation.file.empty())loadSourceLocation(displayPath(violation.file), static_cast<int>(violation.line));
 }
 

@@ -96,7 +96,99 @@ std::optional<StandardProfile> findStandardProfile(std::string_view id) noexcept
 }
 
 std::span<const StandardRuleEntry> standardRuleInventory() noexcept { return Inventory; }
+
+std::optional<StandardRuleEntry> findStandardRule(std::string_view clauseId) noexcept {
+    const auto it = std::find_if(Inventory.begin(), Inventory.end(),
+        [&](const auto& entry) { return entry.clauseId == clauseId; });
+    if (it == Inventory.end()) return std::nullopt;
+    return *it;
+}
+
 std::span<const StandardRuleDetail> standardRuleDetails() noexcept { return Details; }
+
+std::string_view standardRuleFactLayer(std::string_view clauseId) noexcept {
+    if (clauseId == "GJB9765.4.12.b" || clauseId == "GJB9765.4.12.d") {
+        return "时序约束";
+    }
+    if (clauseId.starts_with("GJB10157.5.1.") || clauseId.starts_with("GJB10157.5.3.") ||
+        clauseId.starts_with("GJB10157.5.4.") || clauseId.starts_with("GJB9765.4.1.") ||
+        clauseId.starts_with("GJB9765.4.3.") || clauseId.starts_with("GJB9765.4.4.")) {
+        return "源码文本";
+    }
+    if (clauseId.starts_with("GJB10157.6.") || clauseId.starts_with("GJB10157.7.1.") ||
+        clauseId.starts_with("GJB10157.7.2.") || clauseId.starts_with("GJB10157.7.3.") ||
+        clauseId.starts_with("GJB10157.8.") || clauseId.starts_with("GJB10157.11.") ||
+        clauseId == "GJB10157.9.1.1" || clauseId == "GJB10157.9.1.2" ||
+        clauseId == "GJB10157.9.4.8" ||
+        clauseId.starts_with("GJB9765.4.6.") || clauseId.starts_with("GJB9765.4.9.") ||
+        clauseId.starts_with("GJB9765.4.10.") || clauseId == "GJB9765.4.2.f") {
+        return "细化网表";
+    }
+    return "语法 AST";
+}
+
+std::pair<std::string_view, std::string_view>
+findStandardRuleCodeSnippets(std::string_view clauseId) noexcept {
+    struct SnippetEntry {
+        std::string_view clauseId;
+        std::string_view badCode;
+        std::string_view goodCode;
+    };
+    static constexpr std::array<SnippetEntry, 24> kSnippets{{
+        {"GJB10157.5.1.1", "// 缺少文件头版权/作者/日期/功能说明注释\nmodule top(input clk); endmodule",
+                           "// File: top.v\n// Author: team\n// Date: 2026-01-01\n// Description: Top module\nmodule top(input clk); endmodule"},
+        {"GJB10157.5.2.10", "module top(input wire clk, input wire unused_in, output reg q);\n  always @(posedge clk) q <= 1'b1;\nendmodule",
+                            "module top(input wire clk, input wire used_in, output reg q);\n  always @(posedge clk) q <= used_in;\nendmodule"},
+        {"GJB10157.5.2.16", "defparam u_sub.WIDTH = 16;",
+                            "sub_mod #(.WIDTH(16)) u_sub (.clk(clk));"},
+        {"GJB10157.6.2.1", "always @(posedge clk or negedge rst_n) q1 <= d1;\nalways @(posedge clk) if (!rst_n) q2 <= 0;",
+                           "always @(posedge clk or negedge rst_n) begin\n  if (!rst_n) begin q1 <= 0; q2 <= 0; end\n  else begin q1 <= d1; q2 <= d2; end\nend"},
+        {"GJB10157.6.2.4", "always @(posedge clk) clk_div <= ~clk_div;\nalways @(posedge clk_div) q <= d;",
+                           "BUFG u_bufg (.I(clk_div_raw), .O(clk_div));\nalways @(posedge clk_div) q <= d;"},
+        {"GJB10157.7.2.1", "always @(*) begin\n  if (en) y = a; // 缺少 else 产生锁存器\nend",
+                           "always @(*) begin\n  y = 1'b0;\n  if (en) y = a;\nend"},
+        {"GJB10157.7.2.2", "assign a = b & en;\nassign b = a | din; // 纯组合环路",
+                           "always @(posedge clk) b <= a | din;\nassign a = b & en;"},
+        {"GJB10157.7.3.1", "assign bus = (en1 & en2) ? data : 1'bz;",
+                           "always @(posedge clk) oe_q <= en1 & en2;\nassign bus = oe_q ? data : 1'bz;"},
+        {"GJB10157.8.1", "wire [7:0] a; wire [3:0] b;\nassign eq = (a == b);",
+                         "wire [7:0] a; wire [3:0] b;\nassign eq = (a == {4'b0, b});"},
+        {"GJB10157.9.1.1", "always @(posedge clk) q <= a;\nalways @(posedge clk) q <= b; // 多驱动",
+                           "always @(posedge clk) q <= sel ? a : b;"},
+        {"GJB10157.9.1.2", "reg [7:0] y; wire [15:0] x;\nalways @(posedge clk) y <= x;",
+                           "reg [7:0] y; wire [15:0] x;\nalways @(posedge clk) y <= x[7:0];"},
+        {"GJB10157.9.1.3", "always @(*) y <= a & b; // 组合块禁用非阻塞赋值",
+                           "always @(*) y = a & b;"},
+        {"GJB10157.9.1.4", "always @(posedge clk) q = d; // 时序块禁用阻塞赋值",
+                           "always @(posedge clk) q <= d;"},
+        {"GJB10157.9.2.1", "case (sel)\n  2'b00: y = a;\n  2'b01: y = b;\nendcase // 缺少 default",
+                           "case (sel)\n  2'b00: y = a;\n  2'b01: y = b;\n  default: y = 1'b0;\nendcase"},
+        {"GJB10157.9.2.8", "casex (cmd)\n  2'b1?: y = a;\nendcase",
+                           "case (cmd)\n  2'b10, 2'b11: y = a;\n  default: y = 1'b0;\nendcase"},
+        {"GJB10157.10.5", "localparam S0=2'b00, S1=2'b11; // 跳变翻转 2 位",
+                          "localparam S0=2'b00, S1=2'b01, S2=2'b11, S3=2'b10; // Gray 码每次仅翻转 1 位"},
+        {"GJB10157.11.1", "always @(posedge clk_b) sync1 <= src_a & en_b; // CDC 前禁放组合逻辑",
+                          "always @(posedge clk_b) begin sync1 <= src_a; sync2 <= sync1; end"},
+        {"GJB10157.11.2", "always @(posedge clk_b) begin sync1 <= src_a; sync2 <= sync1 ^ mask; end",
+                          "always @(posedge clk_b) begin sync1 <= src_a; sync2 <= sync1; out_q <= sync2 ^ mask; end"},
+        {"GJB10157.11.3", "always @(posedge clk_b) if (en) sync1 <= src_a; // 第一级禁带反馈环路",
+                          "always @(posedge clk_b) begin sync1 <= src_a; sync2 <= sync1; end"},
+        {"GJB9765.4.2.f", "data_reg <= data_in when en = '1' else data_reg; -- 并发条件锁存器",
+                          "process(clk) begin if rising_edge(clk) then if en='1' then data_reg <= data_in; end if; end if; end process;"},
+        {"GJB9765.4.8.c", "case sel is\n  when \"00\" => y <= a;\nend case; -- 缺少 when others",
+                          "case sel is\n  when \"00\" => y <= a;\n  when others => y <= '0';\nend case;"},
+        {"GJB9765.4.9.d.1", "process(clk_b) begin if rising_edge(clk_b) then q <= sig_clk_a; end if; end process;",
+                            "process(clk_b) begin if rising_edge(clk_b) then s1 <= sig_clk_a; s2 <= s1; end if; end process;"},
+        {"GJB9765.4.11.b", "signal state : state_t; -- 缺少安全综合属性",
+                           "signal state : state_t;\nattribute syn_encoding of state : signal is \"safe, onehot\";"},
+        {"GJB9765.4.12.c", "port (q : buffer std_logic);",
+                           "port (q : out std_logic); -- 改用 out + 内部信号回读"},
+    }};
+    for (const auto& item : kSnippets) {
+        if (item.clauseId == clauseId) return {item.badCode, item.goodCode};
+    }
+    return {{}, {}};
+}
 
 std::string standardRuleDisplayId(std::string_view clauseId) {
     const auto official = std::find_if(PublicIds.begin(), PublicIds.end(),

@@ -45,6 +45,10 @@ add_executable(fpga_v2_soc_stress_tests v2_soc_stress_tests.cpp ../src/cli/comma
 target_link_libraries(fpga_v2_soc_stress_tests PRIVATE fpga_core fpga_build_options)
 add_test(NAME v2_soc_stress_unit COMMAND fpga_v2_soc_stress_tests)
 
+add_executable(fpga_v2_3_industrial_tests v2_3_industrial_tests.cpp ../src/cli/command_line.cpp)
+target_link_libraries(fpga_v2_3_industrial_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME v2_3_industrial_unit COMMAND fpga_v2_3_industrial_tests)
+
 add_executable(fpga_standard_accuracy_tests standard_accuracy_tests.cpp)
 target_link_libraries(fpga_standard_accuracy_tests PRIVATE fpga_core fpga_build_options)
 add_test(NAME standard_accuracy_unit COMMAND fpga_standard_accuracy_tests)

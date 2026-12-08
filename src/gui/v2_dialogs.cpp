@@ -1,6 +1,8 @@
 #include "gui/v2_dialogs.h"
+#include "gui/studio_widgets.h"
 #include "gui/win32_window_theme.h"
 
+#include "analysis/ruleset_io.h"
 #include "analysis/standard_profiles.h"
 #include "core/platform_path.h"
 #include "report/report_writer.h"
@@ -17,6 +19,7 @@
 #include <QImage>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QPainter>
@@ -52,30 +55,6 @@ QString displayPath(const std::filesystem::path& path) {
 #else
     return qstr(core::pathToUtf8(path));
 #endif
-}
-
-QString cdcStatusLabel(const std::string& status) {
-    if (status == "synchronized") return QStringLiteral("✓ 已2级同步");
-    if (status == "gray-synchronized") return QStringLiteral("✓ Gray码同步");
-    if (status == "multi-bit-skew-risk") return QStringLiteral("⚠ 多比特非格雷码总线偏斜风险");
-    if (status == "synchronous-constraint") return QStringLiteral("✓ 约束同步时钟");
-    if (status == "false-path") return QStringLiteral("✓ 约束伪路径");
-    if (status == "comb-in-cdc") return QStringLiteral("✗ CDC前组合逻辑 (R-15-1)");
-    if (status == "stage1-feedback") return QStringLiteral("✗ 一级同步反馈 (R-15-3)");
-    return QStringLiteral("✗ 缺少同步器");
-}
-
-QColor cdcStatusColor(const std::string& status, bool dark) {
-    if (status == "synchronized" || status == "gray-synchronized") {
-        return dark ? QColor("#6ee7b7") : QColor("#15803d");
-    }
-    if (status == "multi-bit-skew-risk") {
-        return dark ? QColor("#fbbf24") : QColor("#b45309");
-    }
-    if (status == "synchronous-constraint" || status == "false-path") {
-        return dark ? QColor("#93c5fd") : QColor("#1d4ed8");
-    }
-    return dark ? QColor("#fca5a5") : QColor("#b91c1c");
 }
 
 class DiffHighlighter final : public QSyntaxHighlighter {
@@ -320,7 +299,7 @@ DesignInsightsDialog::DesignInsightsDialog(const analysis::AnalysisResult& resul
                                            JumpCallback onJump, QWidget* parent)
     : QDialog(parent), fsms_(result.fsmDiagrams) {
     setObjectName("designInsightsDialog");
-    setWindowTitle(QStringLiteral("跨时钟域 (CDC) 矩阵与状态机可视化"));
+    setWindowTitle(QStringLiteral("设计可视化与状态机分析"));
     setWindowFlags(Qt::Window | Qt::WindowTitleHint | Qt::WindowSystemMenuHint |
                    Qt::WindowMinMaxButtonsHint | Qt::WindowCloseButtonHint);
     setAttribute(Qt::WA_DeleteOnClose);
@@ -328,111 +307,20 @@ DesignInsightsDialog::DesignInsightsDialog(const analysis::AnalysisResult& resul
     resize(1080, 740);
 
     auto* layout = new QVBoxLayout(this);
+    layout->setContentsMargins(18, 16, 18, 16);
+    layout->setSpacing(12);
     auto* tabs = new QTabWidget(this);
     tabs->setObjectName("designInsightsTabs");
+    tabs->setElideMode(Qt::ElideNone);
 
-    // Tab 1: CDC Matrix + Clock Domain Diagnostic Summary
-    auto* cdcPage = new QWidget(tabs);
-    auto* cdcLayout = new QVBoxLayout(cdcPage);
-
-    std::set<std::string> detectedClocks;
-    std::size_t unitsWithClocks = 0;
-    for (const auto& unit : result.structure) {
-        if (!unit.clocks.empty()) ++unitsWithClocks;
-        for (const auto& clk : unit.clocks) {
-            if (!clk.signal.empty()) detectedClocks.insert(clk.signal);
-        }
-    }
-    QStringList clockNames;
-    for (const auto& clk : detectedClocks) {
-        clockNames.push_back(qstr(clk));
-        if (clockNames.size() >= 8) break;
-    }
-    QString clockListText = clockNames.join(QStringLiteral(", "));
-    if (detectedClocks.size() > 8) {
-        clockListText += QStringLiteral(" 等 %1 个").arg(detectedClocks.size());
-    }
-
-    std::size_t safeSyncCount = 0;
-    std::size_t exemptCount = 0;
-    std::size_t riskCount = 0;
-    for (const auto& c : result.cdcCrossings) {
-        if (c.status == "synchronized" || c.status == "gray-synchronized") ++safeSyncCount;
-        else if (c.status == "synchronous-constraint" || c.status == "false-path") ++exemptCount;
-        else ++riskCount;
-    }
-
-    QString summaryText;
-    if (!result.cdcCrossings.empty()) {
-        summaryText = QStringLiteral("已识别时钟信号 %1 个（%2）· 跨时钟域交互 %3 条（✓ 安全同步 %4 · ✓ 约束豁免 %5 · ⚠ 风险 %6）。双击任意行可跳转至 RTL 源码；拖动列标题分隔线可自由调节列宽。")
-            .arg(detectedClocks.size())
-            .arg(clockListText.isEmpty() ? QStringLiteral("无") : clockListText)
-            .arg(result.cdcCrossings.size())
-            .arg(safeSyncCount).arg(exemptCount).arg(riskCount);
-    } else if (detectedClocks.empty()) {
-        summaryText = QStringLiteral("未检出跨时钟域交互：当前分析的 %1 个设计单元中未识别到时序时钟域（工程可能仅包含组合逻辑或声明文件）。")
-            .arg(result.structure.size());
-    } else if (detectedClocks.size() == 1) {
-        summaryText = QStringLiteral("未检出跨时钟域交互：当前工程 %1 个含时序模块均工作于单一时钟域（%2），属于单时钟域同步设计，因此无异步跨时钟域路径。")
-            .arg(unitsWithClocks).arg(clockListText);
-    } else {
-        summaryText = QStringLiteral("未检出直接跨时钟域信号传输：当前工程共识别到 %1 个时钟名（%2），各模块内部及已解析顶层实例连线中未发现跨时钟域信号交叉。若顶层文件或外部时钟/FIFO IP 未纳入分析，请将顶层 RTL 与 XDC/SDC 时序约束一并加入后重新分析。")
-            .arg(detectedClocks.size()).arg(clockListText);
-    }
-
-    auto* cdcSummary = new QLabel(summaryText, cdcPage);
-    cdcSummary->setObjectName("cdcSummaryLabel");
-    cdcSummary->setWordWrap(true);
-    cdcSummary->setStyleSheet(dark
-        ? QStringLiteral("QLabel#cdcSummaryLabel { background: #1e2430; border: 1px solid #334155; border-radius: 6px; padding: 8px 12px; color: #cbd5e1; }")
-        : QStringLiteral("QLabel#cdcSummaryLabel { background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px 12px; color: #334155; }"));
-    cdcLayout->addWidget(cdcSummary);
-
-    cdcTable_ = new QTableWidget(static_cast<int>(result.cdcCrossings.size()), 6, cdcPage);
-    cdcTable_->setObjectName("cdcMatrixTable");
-    cdcTable_->setHorizontalHeaderLabels({QStringLiteral("模块"), QStringLiteral("源时钟"),
-        QStringLiteral("目标时钟"), QStringLiteral("跨时钟域信号"), QStringLiteral("同步状态"),
-        QStringLiteral("位置")});
-    for (int i = 0; i < static_cast<int>(result.cdcCrossings.size()); ++i) {
-        const auto& c = result.cdcCrossings[static_cast<std::size_t>(i)];
-        auto* modItem = new QTableWidgetItem(qstr(c.moduleName));
-        modItem->setToolTip(qstr(c.moduleName));
-        cdcTable_->setItem(i, 0, modItem);
-        cdcTable_->setItem(i, 1, new QTableWidgetItem(qstr(c.sourceClock)));
-        cdcTable_->setItem(i, 2, new QTableWidgetItem(qstr(c.destinationClock)));
-        auto* sigItem = new QTableWidgetItem(qstr(c.signalName));
-        sigItem->setToolTip(qstr(c.signalName));
-        cdcTable_->setItem(i, 3, sigItem);
-        auto* statusItem = new QTableWidgetItem(cdcStatusLabel(c.status));
-        statusItem->setForeground(cdcStatusColor(c.status, dark));
-        statusItem->setToolTip(cdcStatusLabel(c.status));
-        cdcTable_->setItem(i, 4, statusItem);
-        const auto fileStr = displayPath(c.location.file);
-        auto* locItem = new QTableWidgetItem(
-            QStringLiteral("%1:%2").arg(QFileInfo(fileStr).fileName()).arg(c.location.line));
-        locItem->setToolTip(QStringLiteral("%1:%2").arg(fileStr).arg(c.location.line));
-        locItem->setData(Qt::UserRole, fileStr);
-        locItem->setData(Qt::UserRole + 1, static_cast<int>(c.location.line));
-        cdcTable_->setItem(i, 5, locItem);
-    }
-    configureResizableTable(cdcTable_, {160, 120, 120, 160, 220, 200});
-    cdcTable_->setSortingEnabled(true);
-    connect(cdcTable_, &QTableWidget::cellDoubleClicked, this, [this, onJump](int row, int) {
-        if (!onJump) return;
-        if (const auto* loc = cdcTable_->item(row, 5)) {
-            onJump(loc->data(Qt::UserRole).toString(), loc->data(Qt::UserRole + 1).toInt());
-        }
-    });
-    cdcLayout->addWidget(cdcTable_, 1);
-    tabs->addTab(cdcPage, QStringLiteral("CDC 交互矩阵 (%1)").arg(result.cdcCrossings.size()));
-
-    // Tab 2: FSM State Graph (True Vector SVG + Zoom/Pan + Transition Conditions Table)
+    // Tab 1: FSM State Graph (True Vector SVG + Zoom/Pan + Transition Conditions Table)
     auto* fsmPage = new QWidget(tabs);
     auto* fsmLayout = new QVBoxLayout(fsmPage);
     auto* fsmTop = new QHBoxLayout;
     fsmTop->addWidget(new QLabel(QStringLiteral("选择状态机："), fsmPage));
     fsmSelector_ = new QComboBox(fsmPage);
     fsmSelector_->setObjectName("fsmSelectorCombo");
+    polishRoundedComboPopup(fsmSelector_);
     for (const auto& f : fsms_) {
         fsmSelector_->addItem(QStringLiteral("%1 :: %2 (%3 态)")
             .arg(qstr(f.moduleName), qstr(f.stateSignal)).arg(f.states.size()));
@@ -546,44 +434,75 @@ DesignInsightsDialog::DesignInsightsDialog(const analysis::AnalysisResult& resul
     else fsmSummaryLabel_->setText(QStringLiteral("当前分析结果中未识别到状态机。"));
     tabs->addTab(fsmPage, QStringLiteral("FSM 状态转移图 (%1)").arg(fsms_.size()));
 
-    // Tab 3: Clock & Reset Topology (from DesignDatabase)
+    // Tab 3: Clock & Reset Topology + Whitebox/Blackbox Elaborated Instance Classification
     auto* topoPage = new QWidget(tabs);
     auto* topoLayout = new QVBoxLayout(topoPage);
+    std::size_t whiteboxCount = result.structure.size();
+    std::size_t blackboxCount = 0;
+    std::size_t unresolvedCount = 0;
+    for (const auto& u : result.structure) {
+        for (const auto& inst : u.instances) {
+            if (inst.external) ++blackboxCount;
+            else if (!inst.resolved) ++unresolvedCount;
+        }
+    }
+    auto* topoBanner = new QLabel(
+        QStringLiteral("设计层次细化统计：白盒模块（源码已解析）%1 个 · 黑盒 IP / 器件原语 %2 个 · 未解析子实例 %3 个")
+            .arg(whiteboxCount).arg(blackboxCount).arg(unresolvedCount),
+        topoPage);
+    topoBanner->setObjectName("topologySummaryLabel");
+    topoBanner->setWordWrap(true);
+    topoBanner->setStyleSheet(dark
+        ? QStringLiteral("QLabel#topologySummaryLabel { background: #1E2430; border: 1px solid #2E3342; border-radius: 8px; padding: 8px 12px; color: #CBD5E1; font-size: 12px; }")
+        : QStringLiteral("QLabel#topologySummaryLabel { background: #F5F6FA; border: 1px solid #DDE1EA; border-radius: 8px; padding: 8px 12px; color: #334155; font-size: 12px; }"));
+    topoLayout->addWidget(topoBanner);
+
     auto* topoTree = new QTreeWidget(topoPage);
     topoTree->setObjectName("clockResetTopologyTree");
-    topoTree->setHeaderLabels({QStringLiteral("模块 / 域对象"), QStringLiteral("属性"), QStringLiteral("统计")});
-    const auto db = analysis::Analyzer::buildDesignDatabase(result);
-    const auto mods = db.getModules();
-    for (const auto& modRef : mods) {
-        const auto& mod = modRef.get();
+    topoTree->setHeaderLabels({QStringLiteral("模块 / 域对象 / 子实例"), QStringLiteral("分类与属性"), QStringLiteral("位置与统计")});
+    for (const auto& u : result.structure) {
         auto* modItem = new QTreeWidgetItem(topoTree, {
-            qstr(mod.name()),
-            QStringLiteral("设计模块"),
-            QStringLiteral("端口 %1 / 时钟 %2 / 复位 %3 / 实例 %4")
-                .arg(mod.ports().size()).arg(mod.clocks().size())
-                .arg(mod.resets().size()).arg(mod.instances().size())});
-        for (const auto& clk : mod.clocks()) {
-            new QTreeWidgetItem(modItem, {QStringLiteral("时钟: %1").arg(qstr(clk.name)),
+            qstr(u.name),
+            u.topLevel ? QStringLiteral("白盒顶层模块 (Whitebox Top)") : QStringLiteral("白盒模块 (Whitebox)"),
+            QStringLiteral("端口 %1 / 时钟 %2 / 复位 %3 / 子实例 %4")
+                .arg(u.ports.size()).arg(u.clocks.size())
+                .arg(u.resets.size()).arg(u.instances.size())});
+        for (const auto& clk : u.clocks) {
+            new QTreeWidgetItem(modItem, {QStringLiteral("时钟: %1").arg(qstr(clk.signal)),
                 QStringLiteral("Clock Domain"), QStringLiteral("Line %1").arg(clk.location.line)});
         }
-        for (const auto& rst : mod.resets()) {
-            new QTreeWidgetItem(modItem, {QStringLiteral("复位: %1").arg(qstr(rst.name)),
+        for (const auto& rst : u.resets) {
+            new QTreeWidgetItem(modItem, {QStringLiteral("复位: %1").arg(qstr(rst.signal)),
                 QStringLiteral("%1 / %2")
-                    .arg(rst.asynchronous ? QStringLiteral("异步") : QStringLiteral("同步"))
+                    .arg(rst.asynchronous ? QStringLiteral("异步复位") : QStringLiteral("同步复位"))
                     .arg(rst.activeHigh ? QStringLiteral("高有效") : QStringLiteral("低有效")),
                 QStringLiteral("Line %1").arg(rst.location.line)});
+        }
+        for (const auto& inst : u.instances) {
+            const QString instKind = inst.external
+                ? QStringLiteral("黑盒 IP / 原语 (Blackbox)")
+                : (inst.resolved ? QStringLiteral("已解析白盒实例") : QStringLiteral("未解析实例 (缺失源码)"));
+            auto* instItem = new QTreeWidgetItem(modItem, {
+                QStringLiteral("实例 %1 : %2").arg(qstr(inst.name), qstr(inst.target)),
+                instKind,
+                QStringLiteral("Line %1").arg(inst.location.line)});
+            if (inst.external) {
+                instItem->setForeground(1, dark ? QColor("#93c5fd") : QColor("#1d4ed8"));
+            } else if (!inst.resolved) {
+                instItem->setForeground(1, dark ? QColor("#fbbf24") : QColor("#b45309"));
+            }
         }
         modItem->setExpanded(true);
     }
     topoTree->header()->setSectionResizeMode(QHeaderView::Interactive);
     topoTree->header()->setStretchLastSection(true);
     topoTree->setColumnWidth(0, 280);
-    topoTree->setColumnWidth(1, 160);
-    topoTree->setColumnWidth(2, 420);
+    topoTree->setColumnWidth(1, 210);
+    topoTree->setColumnWidth(2, 380);
     topoLayout->addWidget(topoTree, 1);
-    tabs->addTab(topoPage, QStringLiteral("时钟与复位拓扑 (%1)").arg(mods.size()));
+    tabs->addTab(topoPage, QStringLiteral("时钟与复位拓扑 (%1)").arg(result.structure.size()));
 
-    // Tab 4: Module Complexity Heatmap & Hierarchy SVG Export
+    // Tab 4: Module Complexity Heatmap & Hierarchy SVG/XML Export
     auto* metricsPage = new QWidget(tabs);
     auto* metricsLayout = new QVBoxLayout(metricsPage);
     auto* metricsTop = new QHBoxLayout;
@@ -596,17 +515,19 @@ DesignInsightsDialog::DesignInsightsDialog(const analysis::AnalysisResult& resul
         metricsPage);
     qgLabel->setWordWrap(true);
     metricsTop->addWidget(qgLabel, 1);
+    auto* exportHierXmlBtn = new QPushButton(QStringLiteral("导出层次 XML…"), metricsPage);
+    exportHierXmlBtn->setObjectName("exportHierarchyXmlButton");
     auto* exportHierBtn = new QPushButton(QStringLiteral("导出层次拓扑 (SVG)…"), metricsPage);
     exportHierBtn->setObjectName("exportHierarchySvgButton");
+    metricsTop->addWidget(exportHierXmlBtn);
     metricsTop->addWidget(exportHierBtn);
     metricsLayout->addLayout(metricsTop);
 
-    auto* metricsTable = new QTableWidget(static_cast<int>(result.moduleMetrics.size()), 9, metricsPage);
+    auto* metricsTable = new QTableWidget(static_cast<int>(result.moduleMetrics.size()), 8, metricsPage);
     metricsTable->setObjectName("moduleMetricsTable");
     metricsTable->setHorizontalHeaderLabels({QStringLiteral("模块"), QStringLiteral("寄存器"),
         QStringLiteral("组合赋值"), QStringLiteral("时钟域"), QStringLiteral("复位域"),
-        QStringLiteral("子实例"), QStringLiteral("FSM"), QStringLiteral("最大分支深度"),
-        QStringLiteral("CDC 风险")});
+        QStringLiteral("子实例"), QStringLiteral("FSM"), QStringLiteral("最大分支深度")});
     metricsTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     metricsTable->setSelectionBehavior(QAbstractItemView::SelectRows);
     metricsTable->setSortingEnabled(false);
@@ -632,12 +553,9 @@ DesignInsightsDialog::DesignInsightsDialog(const analysis::AnalysisResult& resul
         if (m.maxBranchDepth >= 5) depthItem->setForeground(dark ? QColor("#fca5a5") : QColor("#b91c1c"));
         else if (m.maxBranchDepth >= 4) depthItem->setForeground(dark ? QColor("#fbbf24") : QColor("#b45309"));
         metricsTable->setItem(i, 7, depthItem);
-        auto* cdcItem = numItem(m.cdcRiskCount);
-        if (m.cdcRiskCount > 0) cdcItem->setForeground(dark ? QColor("#fca5a5") : QColor("#b91c1c"));
-        metricsTable->setItem(i, 8, cdcItem);
     }
     metricsTable->setSortingEnabled(true);
-    configureResizableTable(metricsTable, {200, 88, 96, 88, 88, 88, 76, 120, 96});
+    configureResizableTable(metricsTable, {220, 96, 100, 92, 92, 92, 82, 130});
     connect(metricsTable, &QTableWidget::cellDoubleClicked, this, [metricsTable, onJump](int row, int) {
         if (!onJump) return;
         if (const auto* cell = metricsTable->item(row, 0)) {
@@ -645,6 +563,17 @@ DesignInsightsDialog::DesignInsightsDialog(const analysis::AnalysisResult& resul
         }
     });
     const auto hierarchySvg = report::renderHierarchySvg(result, dark);
+    const auto hierarchyXml = report::renderHierarchyXml(result);
+    connect(exportHierXmlBtn, &QPushButton::clicked, this, [this, hierarchyXml] {
+        const auto path = QFileDialog::getSaveFileName(this, QStringLiteral("导出细化设计层次结构 (XML)"),
+            QStringLiteral("hierarchy.xml"), QStringLiteral("XML 层次文件 (*.xml)"));
+        if (path.isEmpty()) return;
+        QSaveFile f(path);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            f.write(hierarchyXml.data(), static_cast<qint64>(hierarchyXml.size()));
+            f.commit();
+        }
+    });
     connect(exportHierBtn, &QPushButton::clicked, this, [this, hierarchySvg] {
         const auto path = QFileDialog::getSaveFileName(this, QStringLiteral("导出设计层次拓扑图 (SVG)"),
             QStringLiteral("design_hierarchy.svg"), QStringLiteral("SVG 矢量图 (*.svg)"));
@@ -714,17 +643,22 @@ void DesignInsightsDialog::selectFsm(int index) {
 RuleTreeDialog::RuleTreeDialog(const QString& standardId,
                                const QStringList& currentlyDisabled,
                                bool mandatoryOnly,
+                               const std::vector<analysis::RuleSeverityOverride>& currentOverrides,
                                QWidget* parent)
     : QDialog(parent), standardId_(standardId) {
     setObjectName("ruleTreeDialog");
     setWindowTitle(QStringLiteral("可视化规则树配置 — %1").arg(standardId));
-    resize(780, 580);
+    setWindowFlags(Qt::Window | Qt::WindowTitleHint | Qt::WindowSystemMenuHint |
+                   Qt::WindowMinMaxButtonsHint | Qt::WindowCloseButtonHint);
+    resize(980, 680);
 
     auto* layout = new QVBoxLayout(this);
+    layout->setContentsMargins(18, 16, 18, 16);
+    layout->setSpacing(10);
     auto* topRow = new QHBoxLayout;
     searchEdit_ = new QLineEdit(this);
     searchEdit_->setObjectName("ruleTreeSearch");
-    searchEdit_->setPlaceholderText(QStringLiteral("搜索规则编号或关键字（如 R-15-1、时钟、状态机）…"));
+    searchEdit_->setPlaceholderText(QStringLiteral("搜索规则编号、检测层次或关键字（如 R-15-1、细化网表、时钟）…"));
     searchEdit_->setClearButtonEnabled(true);
     topRow->addWidget(searchEdit_, 1);
 
@@ -737,26 +671,55 @@ RuleTreeDialog::RuleTreeDialog(const QString& standardId,
     auto* quickRow = new QHBoxLayout;
     auto* selectAllBtn = new QPushButton(QStringLiteral("全部启用"), this);
     auto* onlyCompulsoryBtn = new QPushButton(QStringLiteral("仅勾选强制 (R)"), this);
-    auto* exportBtn = new QPushButton(QStringLiteral("导出为 .fpga-lint.conf 模板…"), this);
+    auto* importRulesetBtn = new QPushButton(QStringLiteral("导入规则集…"), this);
+    importRulesetBtn->setObjectName("importRulesetButton");
+    auto* exportRulesetBtn = new QPushButton(QStringLiteral("导出规则集…"), this);
+    exportRulesetBtn->setObjectName("exportRulesetButton");
+    auto* exportBtn = new QPushButton(QStringLiteral("导出 .fpga-lint.conf…"), this);
     quickRow->addWidget(selectAllBtn);
     quickRow->addWidget(onlyCompulsoryBtn);
     quickRow->addStretch();
+    quickRow->addWidget(importRulesetBtn);
+    quickRow->addWidget(exportRulesetBtn);
     quickRow->addWidget(exportBtn);
     layout->addLayout(quickRow);
 
-    ruleTree_ = new QTreeWidget(this);
+    auto* splitter = new QSplitter(Qt::Vertical, this);
+    splitter->setChildrenCollapsible(false);
+
+    const bool isDarkDialog = parent && parent->palette().color(QPalette::Window).lightness() < 128;
+    ruleTree_ = new QTreeWidget(splitter);
     ruleTree_->setObjectName("ruleTreeWidget");
+    ruleTree_->setFocusPolicy(Qt::NoFocus);
+    ruleTree_->setStyleSheet(isDarkDialog
+        ? QStringLiteral(
+            "QTreeWidget#ruleTreeWidget { outline: 0; }"
+            "QTreeWidget#ruleTreeWidget::item { min-height: 36px; padding-top: 0px; padding-bottom: 0px; border: none; outline: none; }"
+            "QTreeWidget#ruleTreeWidget::item:selected { background: #1c3554; color: #f1f5f9; border: none; outline: none; }"
+            "QTreeWidget#ruleTreeWidget::branch { background: transparent; border: none; }"
+            "QTreeWidget#ruleTreeWidget::branch:selected { background: transparent; border: none; }")
+        : QStringLiteral(
+            "QTreeWidget#ruleTreeWidget { outline: 0; }"
+            "QTreeWidget#ruleTreeWidget::item { min-height: 36px; padding-top: 0px; padding-bottom: 0px; border: none; outline: none; }"
+            "QTreeWidget#ruleTreeWidget::item:selected { background: #e8f1ff; color: #1d4ed8; border: none; outline: none; }"
+            "QTreeWidget#ruleTreeWidget::branch { background: transparent; border: none; }"
+            "QTreeWidget#ruleTreeWidget::branch:selected { background: transparent; border: none; }"));
     ruleTree_->setHeaderLabels({QStringLiteral("规则编号"), QStringLiteral("类别"),
-                                QStringLiteral("判定方式"), QStringLiteral("规则摘要")});
+                                QStringLiteral("检测层次"), QStringLiteral("严重等级"),
+                                QStringLiteral("规则摘要")});
     std::set<QString> disabledSet;
     for (const auto& d : currentlyDisabled) disabledSet.insert(d.trimmed().toLower());
+    std::map<std::string, analysis::Severity> overrideMap;
+    for (const auto& ov : currentOverrides) overrideMap[ov.ruleId] = ov.severity;
 
     std::map<QString, QTreeWidgetItem*> chapters;
     const std::string stdStr = standardId.toStdString();
     for (const auto& entry : analysis::standardRuleInventory()) {
         if (entry.standardId != stdStr) continue;
         const auto pubId = qstr(analysis::standardRuleDisplayId(entry.clauseId));
+        const auto clauseQ = qstr(entry.clauseId);
         const auto detail = analysis::findStandardRuleDetail(entry.clauseId);
+        const auto factLayer = qstr(analysis::standardRuleFactLayer(entry.clauseId));
         const QString chapter = chapterLabelForRule(stdStr, entry.clauseId);
         auto*& parentItem = chapters[chapter];
         if (!parentItem) {
@@ -766,22 +729,135 @@ RuleTreeDialog::RuleTreeDialog(const QString& standardId,
         auto* item = new QTreeWidgetItem(parentItem, {
             pubId,
             entry.compulsory ? QStringLiteral("强制 (R)") : QStringLiteral("建议 (A)"),
-            detail ? qstr(analysis::standardAssessmentModeName(detail->assessmentMode)) : QString(),
+            factLayer,
+            QString(),
             detail ? qstr(detail->summary) : QString()
         });
+        item->setSizeHint(0, QSize(0, 36));
+        item->setSizeHint(3, QSize(136, 36));
         item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
         const bool isDisabled = disabledSet.contains("all") ||
             disabledSet.contains(pubId.toLower()) ||
-            disabledSet.contains(qstr(entry.clauseId).toLower());
+            disabledSet.contains(clauseQ.toLower());
         item->setCheckState(0, isDisabled ? Qt::Unchecked : Qt::Checked);
         item->setData(0, Qt::UserRole, pubId);
         item->setData(0, Qt::UserRole + 1, entry.compulsory);
-    }
-    ruleTree_->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-    ruleTree_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    ruleTree_->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-    layout->addWidget(ruleTree_, 1);
+        item->setData(0, Qt::UserRole + 2, clauseQ);
+        item->setData(0, Qt::UserRole + 3, static_cast<int>(entry.severity));
 
+        const bool isDark = parent && parent->palette().color(QPalette::Window).lightness() < 128;
+        const QString defaultLabel = QStringLiteral("默认 (%1)").arg(
+            entry.severity == analysis::Severity::Error ? QStringLiteral("错误")
+            : entry.severity == analysis::Severity::Warning ? QStringLiteral("警告")
+            : QStringLiteral("建议"));
+
+        auto* sevBtn = new QPushButton(ruleTree_);
+        sevBtn->setObjectName("ruleSeverityButton");
+        sevBtn->setFixedSize(116, 26);
+        sevBtn->setCursor(Qt::PointingHandCursor);
+        sevBtn->setProperty("defaultLabel", defaultLabel);
+
+        auto applySevBtnState = [sevBtn, isDark, defaultLabel](int sevVal) {
+            sevBtn->setProperty("severityValue", sevVal);
+            QString label = defaultLabel;
+            QString fg = isDark ? QStringLiteral("#e2e8f0") : QStringLiteral("#1e293b");
+            QString bg = isDark ? QStringLiteral("#232833") : QStringLiteral("#ffffff");
+            QString bd = isDark ? QStringLiteral("#3f4756") : QStringLiteral("#cbd5e1");
+            if (sevVal == static_cast<int>(analysis::Severity::Error)) {
+                label = QStringLiteral("错误");
+                fg = isDark ? QStringLiteral("#fca5a5") : QStringLiteral("#b91c1c");
+                bg = isDark ? QStringLiteral("#3b1d24") : QStringLiteral("#fef2f2");
+                bd = isDark ? QStringLiteral("#7f1d1d") : QStringLiteral("#fecaca");
+            } else if (sevVal == static_cast<int>(analysis::Severity::Warning)) {
+                label = QStringLiteral("警告");
+                fg = isDark ? QStringLiteral("#fcd34d") : QStringLiteral("#b45309");
+                bg = isDark ? QStringLiteral("#382b15") : QStringLiteral("#fffbeb");
+                bd = isDark ? QStringLiteral("#78350f") : QStringLiteral("#fde68a");
+            } else if (sevVal == static_cast<int>(analysis::Severity::Suggestion)) {
+                label = QStringLiteral("建议");
+                fg = isDark ? QStringLiteral("#93c5fd") : QStringLiteral("#1d4ed8");
+                bg = isDark ? QStringLiteral("#1a2b42") : QStringLiteral("#eff6ff");
+                bd = isDark ? QStringLiteral("#1e40af") : QStringLiteral("#bfdbfe");
+            }
+            sevBtn->setText(label + QStringLiteral(" ▾"));
+            sevBtn->setStyleSheet(QStringLiteral(
+                "QPushButton#ruleSeverityButton { padding: 0px 8px; font-size: 12px; font-weight: 500; "
+                "border: 1px solid %1; border-radius: 5px; background: %2; color: %3; text-align: center; }"
+                "QPushButton#ruleSeverityButton:hover { border-color: #2563eb; }"
+                "QPushButton#ruleSeverityButton::menu-indicator { image: none; width: 0px; }")
+                .arg(bd, bg, fg));
+        };
+
+        auto* sevMenu = new QMenu(sevBtn);
+        sevMenu->setObjectName("ruleSeverityMenu");
+        polishRoundedMenuPopup(sevMenu);
+        sevMenu->setMinimumWidth(132);
+        sevMenu->setStyleSheet(isDark
+            ? QStringLiteral(
+                "QMenu#ruleSeverityMenu { background-color: #1e2430; border: 1px solid #3f4756; "
+                "border-radius: 6px; padding: 4px; color: #f1f5f9; font-size: 12px; }"
+                "QMenu#ruleSeverityMenu::item { background-color: transparent; padding: 6px 20px 6px 12px; border-radius: 4px; }"
+                "QMenu#ruleSeverityMenu::item:selected { background-color: #3b82f6; color: #ffffff; }")
+            : QStringLiteral(
+                "QMenu#ruleSeverityMenu { background-color: #ffffff; border: 1px solid #cbd5e1; "
+                "border-radius: 6px; padding: 4px; color: #1e293b; font-size: 12px; }"
+                "QMenu#ruleSeverityMenu::item { background-color: transparent; padding: 6px 20px 6px 12px; border-radius: 4px; }"
+                "QMenu#ruleSeverityMenu::item:selected { background-color: #2563eb; color: #ffffff; }"));
+        const std::array<std::pair<QString, int>, 4> choices{{
+            {defaultLabel, -1},
+            {QStringLiteral("错误"), static_cast<int>(analysis::Severity::Error)},
+            {QStringLiteral("警告"), static_cast<int>(analysis::Severity::Warning)},
+            {QStringLiteral("建议"), static_cast<int>(analysis::Severity::Suggestion)}
+        }};
+        for (const auto& [lbl, val] : choices) {
+            auto* act = sevMenu->addAction(lbl);
+            connect(act, &QAction::triggered, sevBtn, [applySevBtnState, val] {
+                applySevBtnState(val);
+            });
+        }
+        sevBtn->setMenu(sevMenu);
+
+        int initVal = -1;
+        const auto ovIt = overrideMap.find(std::string(entry.clauseId));
+        const auto ovIt2 = overrideMap.find(pubId.toStdString());
+        if (ovIt != overrideMap.end() && ovIt->second != entry.severity) {
+            initVal = static_cast<int>(ovIt->second);
+        } else if (ovIt2 != overrideMap.end() && ovIt2->second != entry.severity) {
+            initVal = static_cast<int>(ovIt2->second);
+        }
+        applySevBtnState(initVal);
+
+        auto* cellWrap = new QWidget(ruleTree_);
+        cellWrap->setStyleSheet(QStringLiteral("background: transparent;"));
+        auto* cellLay = new QHBoxLayout(cellWrap);
+        cellLay->setContentsMargins(4, 4, 6, 4);
+        cellLay->setSpacing(0);
+        cellLay->addWidget(sevBtn, 0, Qt::AlignVCenter);
+        cellLay->addStretch();
+        ruleTree_->setItemWidget(item, 3, cellWrap);
+    }
+    ruleTree_->header()->setSectionResizeMode(QHeaderView::Interactive);
+    ruleTree_->header()->setStretchLastSection(true);
+    ruleTree_->setColumnWidth(0, 150);
+    ruleTree_->setColumnWidth(1, 86);
+    ruleTree_->setColumnWidth(2, 92);
+    ruleTree_->setColumnWidth(3, 136);
+    splitter->addWidget(ruleTree_);
+
+    examplePreview_ = new QPlainTextEdit(splitter);
+    examplePreview_->setObjectName("ruleExamplePreview");
+    examplePreview_->setReadOnly(true);
+    examplePreview_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    examplePreview_->setPlaceholderText(QStringLiteral("点击上方任意规则可查看检测层次、判定说明与违规/合规 RTL 正反例对照…"));
+    examplePreview_->setMinimumHeight(110);
+    splitter->addWidget(examplePreview_);
+    splitter->setStretchFactor(0, 3);
+    splitter->setStretchFactor(1, 1);
+    splitter->setSizes({430, 150});
+    layout->addWidget(splitter, 1);
+
+    connect(ruleTree_, &QTreeWidget::currentItemChanged, this,
+            [this](QTreeWidgetItem* current, QTreeWidgetItem*) { updateRulePreview(current); });
     connect(searchEdit_, &QLineEdit::textChanged, this, &RuleTreeDialog::filterTree);
     connect(selectAllBtn, &QPushButton::clicked, this, [this] {
         for (int i = 0; i < ruleTree_->topLevelItemCount(); ++i) {
@@ -798,6 +874,8 @@ RuleTreeDialog::RuleTreeDialog(const QString& standardId,
             }
         }
     });
+    connect(importRulesetBtn, &QPushButton::clicked, this, &RuleTreeDialog::importRuleset);
+    connect(exportRulesetBtn, &QPushButton::clicked, this, &RuleTreeDialog::exportRuleset);
     connect(exportBtn, &QPushButton::clicked, this, &RuleTreeDialog::exportTemplate);
 
     auto* btnRow = new QHBoxLayout;
@@ -824,12 +902,131 @@ void RuleTreeDialog::filterTree(const QString& query) {
             const bool match = needle.isEmpty() ||
                 ch->text(0).toLower().contains(needle) ||
                 ch->text(1).toLower().contains(needle) ||
-                ch->text(3).toLower().contains(needle);
+                ch->text(2).toLower().contains(needle) ||
+                ch->text(4).toLower().contains(needle);
             ch->setHidden(!match);
             if (match) anyVisible = true;
         }
         grp->setHidden(!anyVisible);
     }
+}
+
+void RuleTreeDialog::updateRulePreview(QTreeWidgetItem* item) {
+    if (!examplePreview_) return;
+    if (!item || !item->parent()) {
+        examplePreview_->clear();
+        return;
+    }
+    const auto clauseId = item->data(0, Qt::UserRole + 2).toString().toStdString();
+    const auto pubId = item->data(0, Qt::UserRole).toString();
+    const auto detail = analysis::findStandardRuleDetail(clauseId);
+    const auto* ex = analysis::findStandardRuleExample(clauseId);
+    const auto [badCode, goodCode] = analysis::findStandardRuleCodeSnippets(clauseId);
+    QString text;
+    text += QStringLiteral("规则：%1（内部条款 %2）  |  检测层次：%3  |  评估方式：%4\n")
+        .arg(pubId, qstr(clauseId), qstr(analysis::standardRuleFactLayer(clauseId)),
+             detail ? qstr(analysis::standardAssessmentModeName(detail->assessmentMode)) : QStringLiteral("automated"));
+    if (detail) text += QStringLiteral("说明：%1\n").arg(qstr(detail->summary));
+    if (!badCode.empty() && !goodCode.empty()) {
+        text += QStringLiteral("\n[违规反例]\n%1\n\n[合规正例]\n%2\n")
+            .arg(qstr(badCode), qstr(goodCode));
+    } else if (ex) {
+        text += QStringLiteral("\n%1\n%2\n").arg(qstr(ex->violating), qstr(ex->compliant));
+    }
+    examplePreview_->setPlainText(text);
+}
+
+std::vector<analysis::RuleSeverityOverride> RuleTreeDialog::severityOverrides() const {
+    std::vector<analysis::RuleSeverityOverride> out;
+    for (int i = 0; i < ruleTree_->topLevelItemCount(); ++i) {
+        auto* grp = ruleTree_->topLevelItem(i);
+        for (int j = 0; j < grp->childCount(); ++j) {
+            auto* ch = grp->child(j);
+            auto* w = ruleTree_->itemWidget(ch, 3);
+            if (auto* btn = w ? w->findChild<QPushButton*>("ruleSeverityButton") : nullptr) {
+                const int val = btn->property("severityValue").toInt();
+                if (val >= 0) {
+                    const auto defaultSev = static_cast<analysis::Severity>(ch->data(0, Qt::UserRole + 3).toInt());
+                    const auto chosenSev = static_cast<analysis::Severity>(val);
+                    if (chosenSev != defaultSev) {
+                        out.push_back({ch->data(0, Qt::UserRole + 2).toString().toStdString(), chosenSev});
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+void RuleTreeDialog::importRuleset() {
+    const auto path = QFileDialog::getOpenFileName(this, QStringLiteral("导入规则集配置"),
+        QString(), QStringLiteral("规则集文件 (*.toml *.json *.xml *.lprp);;所有文件 (*)"));
+    if (path.isEmpty()) return;
+    std::string err;
+    const auto loaded = analysis::loadRulesetFile(std::filesystem::path(path.toStdString()), &err);
+    if (!loaded) {
+        QMessageBox::warning(this, QStringLiteral("导入失败"), qstr(err));
+        return;
+    }
+    mandatoryCheck_->setChecked(loaded->mandatoryOnly);
+    std::size_t applied = 0;
+    for (int i = 0; i < ruleTree_->topLevelItemCount(); ++i) {
+        auto* grp = ruleTree_->topLevelItem(i);
+        for (int j = 0; j < grp->childCount(); ++j) {
+            auto* ch = grp->child(j);
+            const auto cid = ch->data(0, Qt::UserRole + 2).toString().toStdString();
+            const auto it = loaded->rules.find(cid);
+            if (it == loaded->rules.end()) continue;
+            ch->setCheckState(0, it->second.enabled ? Qt::Checked : Qt::Unchecked);
+            auto* w = ruleTree_->itemWidget(ch, 3);
+            if (auto* btn = w ? w->findChild<QPushButton*>("ruleSeverityButton") : nullptr) {
+                const auto defSev = static_cast<analysis::Severity>(ch->data(0, Qt::UserRole + 3).toInt());
+                const int targetIdx = (it->second.severity == defSev) ? 0
+                    : (it->second.severity == analysis::Severity::Error ||
+                       it->second.severity == analysis::Severity::Critical) ? 1
+                    : (it->second.severity == analysis::Severity::Warning) ? 2 : 3;
+                if (auto* m = btn->menu(); m && targetIdx < m->actions().size()) {
+                    m->actions()[targetIdx]->trigger();
+                }
+            }
+            ++applied;
+        }
+    }
+    QMessageBox::information(this, QStringLiteral("规则集已导入"),
+        QStringLiteral("已从 %1 应用 %2 条规则的启用状态与严重等级。")
+            .arg(QFileInfo(path).fileName()).arg(applied));
+}
+
+void RuleTreeDialog::exportRuleset() {
+    const auto path = QFileDialog::getSaveFileName(this, QStringLiteral("导出规则集配置"),
+        QStringLiteral("gjb_ruleset.toml"),
+        QStringLiteral("TOML 规则集 (*.toml);;JSON 规则集 (*.json);;通用 XML 规则集 (*.xml *.lprp)"));
+    if (path.isEmpty()) return;
+    analysis::RulesetProfile prof;
+    prof.name = QFileInfo(path).baseName().toStdString();
+    prof.standardId = standardId_.toStdString();
+    prof.mandatoryOnly = mandatoryCheck_->isChecked();
+    for (int i = 0; i < ruleTree_->topLevelItemCount(); ++i) {
+        auto* grp = ruleTree_->topLevelItem(i);
+        for (int j = 0; j < grp->childCount(); ++j) {
+            auto* ch = grp->child(j);
+            const auto cid = ch->data(0, Qt::UserRole + 2).toString().toStdString();
+            auto sev = static_cast<analysis::Severity>(ch->data(0, Qt::UserRole + 3).toInt());
+            auto* w = ruleTree_->itemWidget(ch, 3);
+            if (auto* btn = w ? w->findChild<QPushButton*>("ruleSeverityButton") : nullptr) {
+                const int val = btn->property("severityValue").toInt();
+                if (val >= 0) sev = static_cast<analysis::Severity>(val);
+            }
+            prof.rules[cid] = {ch->checkState(0) == Qt::Checked, sev};
+        }
+    }
+    std::string err;
+    if (!analysis::saveRulesetFile(std::filesystem::path(path.toStdString()), prof, &err)) {
+        QMessageBox::warning(this, QStringLiteral("导出失败"), qstr(err));
+        return;
+    }
+    QMessageBox::information(this, QStringLiteral("导出成功"),
+        QStringLiteral("规则集已保存至：%1（共 %2 条规则）").arg(path).arg(prof.rules.size()));
 }
 
 QStringList RuleTreeDialog::disabledRules() const {

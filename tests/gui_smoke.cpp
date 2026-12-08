@@ -1,6 +1,7 @@
 #include "gui/main_window.h"
 #include <QAction>
 #include <QApplication>
+#include <QCheckBox>
 #include <QDockWidget>
 #include <QPlainTextEdit>
 #include <QTableWidget>
@@ -247,6 +248,8 @@ int main(int argc, char* argv[]) {
             check(config && config->findChild<QComboBox*>("fsmPrioritySelector") != nullptr);
             check(config && config->findChild<QComboBox*>("fpgaTechSelector") != nullptr);
             check(config && config->findChild<QComboBox*>("initialBlocksSelector") != nullptr);
+            auto* yosysBox = config ? config->findChild<QCheckBox*>("yosysBackendCheckbox") : nullptr;
+            check(yosysBox && yosysBox->isChecked());
             if(auto* bb=config?config->findChild<QLineEdit*>("blackBoxesEdit"):nullptr)bb->setText("BUFG");
             if(draft)draft->setCurrentIndex(1);auto* save=config?config->findChild<QPushButton*>("primary"):nullptr;check(save!=nullptr);if(save)save->click();check(standard->currentIndex()==1);standard->setCurrentIndex(0);QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
             settingsAction->trigger();app.processEvents();config=window.findChild<QDialog*>("analysisSettingsDialog");
@@ -382,16 +385,7 @@ int main(int argc, char* argv[]) {
                 app.processEvents();
                 auto* insightsDlg = window.findChild<QDialog*>("designInsightsDialog");
                 check(insightsDlg && insightsDlg->isVisible());
-                auto* cdcSummary = insightsDlg ? insightsDlg->findChild<QLabel*>("cdcSummaryLabel") : nullptr;
-                check(cdcSummary && !cdcSummary->text().isEmpty());
-                auto* cdcTable = insightsDlg ? insightsDlg->findChild<QTableWidget*>("cdcMatrixTable") : nullptr;
-                check(cdcTable != nullptr);
-                if (cdcTable) {
-                    check(cdcTable->horizontalHeader()->stretchLastSection());
-                    for (int c = 0; c < cdcTable->columnCount(); ++c) {
-                        check(cdcTable->horizontalHeader()->sectionResizeMode(c) == QHeaderView::Interactive);
-                    }
-                }
+                check(insightsDlg && insightsDlg->findChild<QTableWidget*>("cdcMatrixTable") == nullptr);
                 check(insightsDlg && insightsDlg->findChild<QWidget*>("fsmGraphCanvas") != nullptr);
                 auto* fsmTable = insightsDlg ? insightsDlg->findChild<QTableWidget*>("fsmTransitionsTable") : nullptr;
                 check(fsmTable != nullptr);
@@ -419,6 +413,8 @@ int main(int argc, char* argv[]) {
                 check(insightsDlg && insightsDlg->findChild<QPushButton*>("exportFsmSvgButton") != nullptr);
                 check(insightsDlg && insightsDlg->findChild<QPushButton*>("exportFsmPngButton") != nullptr);
                 check(insightsDlg && insightsDlg->findChild<QTableWidget*>("moduleMetricsTable") != nullptr);
+                check(insightsDlg && insightsDlg->findChild<QLabel*>("topologySummaryLabel") != nullptr);
+                check(insightsDlg && insightsDlg->findChild<QPushButton*>("exportHierarchyXmlButton") != nullptr);
                 check(insightsDlg && insightsDlg->findChild<QPushButton*>("exportHierarchySvgButton") != nullptr);
                 if (insightsDlg) insightsDlg->accept();
                 QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);

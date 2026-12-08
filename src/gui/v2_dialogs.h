@@ -24,6 +24,7 @@ class QPlainTextEdit;
 class QSvgRenderer;
 class QTableWidget;
 class QTreeWidget;
+class QTreeWidgetItem;
 class QWheelEvent;
 
 namespace fpga::gui {
@@ -63,7 +64,7 @@ private:
     QPointF lastMousePos_{0.0, 0.0};
 };
 
-// Interactive CDC Matrix + Vector SVG FSM Graph + Clock/Reset Topology + Complexity dialog.
+// Interactive Vector SVG FSM Graph + Clock/Reset Topology + Complexity dialog.
 class DesignInsightsDialog final : public QDialog {
 public:
     using JumpCallback = std::function<void(const QString& file, int line)>;
@@ -78,28 +79,34 @@ private:
     QLabel* fsmSummaryLabel_{nullptr};
     FsmGraphCanvas* fsmCanvas_{nullptr};
     QTableWidget* fsmTransitionsTable_{nullptr};
-    QTableWidget* cdcTable_{nullptr};
 };
 
-// Interactive chapter-grouped rule tree configuration dialog (222 GJB rules).
+// Interactive chapter-grouped rule tree configuration dialog (222 GJB rules)
+// with per-rule severity overrides, fact-layer badges, code examples, and ruleset I/O.
 class RuleTreeDialog final : public QDialog {
 public:
     RuleTreeDialog(const QString& standardId,
                    const QStringList& currentlyDisabled,
                    bool mandatoryOnly,
+                   const std::vector<analysis::RuleSeverityOverride>& currentOverrides = {},
                    QWidget* parent = nullptr);
 
     [[nodiscard]] QStringList disabledRules() const;
     [[nodiscard]] bool mandatoryOnly() const;
+    [[nodiscard]] std::vector<analysis::RuleSeverityOverride> severityOverrides() const;
 
 private:
     void filterTree(const QString& query);
+    void updateRulePreview(QTreeWidgetItem* item);
+    void importRuleset();
+    void exportRuleset();
     void exportTemplate();
 
     QString standardId_;
     QLineEdit* searchEdit_{nullptr};
     QCheckBox* mandatoryCheck_{nullptr};
     QTreeWidget* ruleTree_{nullptr};
+    QPlainTextEdit* examplePreview_{nullptr};
 };
 
 // Structured waiver creation dialog (reason, author, approver, date).

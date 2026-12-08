@@ -34,6 +34,8 @@ struct GuiProjectOverrides {
     QString waiversPath;
     bool mandatoryOnly{false};
     bool enableIncrementalCache{true};
+    bool enableYosysBackend{true};
+    std::vector<analysis::RuleSeverityOverride> severityOverrides;
     analysis::FsmOptimizationPriority fsmPriority{analysis::FsmOptimizationPriority::Unspecified};
     analysis::FpgaTechnology fpgaTechnology{analysis::FpgaTechnology::Unspecified};
     std::optional<bool> acceptInitialBlocks;

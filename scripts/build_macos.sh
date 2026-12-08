@@ -23,6 +23,12 @@ mac_release_name="FPGA-HDL-Static-Analyzer-${mac_version}-macOS-${mac_arch}"
 mac_release_dir="$repo_dir/releases/$mac_release_name"
 mkdir -p "$mac_release_dir"
 ditto "$mac_build_dir/fpga_analyzer.app" "$mac_release_dir/FPGA HDL Static Analyzer.app"
+yosys_bin="$(command -v yosys || true)"
+if [[ -z "$yosys_bin" && -x /opt/homebrew/bin/yosys ]]; then yosys_bin="/opt/homebrew/bin/yosys"; fi
+if [[ -n "$yosys_bin" ]]; then
+  python3 "$repo_dir/scripts/bundle_macos_yosys.py" \
+    "$mac_release_dir/FPGA HDL Static Analyzer.app" --yosys "$yosys_bin"
+fi
 cp "$mac_build_dir/fpga_analyzer_cli" "$mac_release_dir/fpga_analyzer_cli"
 cp "$repo_dir/THIRD_PARTY_NOTICES.md" "$mac_release_dir/THIRD_PARTY_NOTICES.md"
 cp "$repo_dir/docs/release_policy.md" "$mac_release_dir/发布说明.md"
@@ -38,7 +44,7 @@ cat > "$mac_release_dir/使用说明.txt" <<'INFO'
 Verilog 规则采用 GJB 10157-2021（110 条，R-X-X 错误 / A-X-X 建议）；VHDL 规则采用 GJB 9765-2020（112 条，含时序约束冲突与周期覆盖检查）。
 主要工作台能力：
   - 源码编辑器行号栏内联缺陷指示点与行底纹高亮；
-  - “CDC / FSM 视图”提供跨时钟域交互矩阵、状态机有向图（支持导出 SVG/PNG）、时钟复位拓扑及模块复杂度热力表（支持导出层次拓扑 SVG）；
+  - “设计视图”提供状态机有向图（支持导出 SVG/PNG）、时钟复位拓扑及模块复杂度热力表（支持导出层次拓扑 SVG/XML）；
   - “规则树”支持按章节可视化启用/禁用规则、一键仅强制 R 类门禁及导出 .fpga-lint.conf；
   - 问题列表右键支持“添加结构化豁免”（自动写入 .fpga-waivers.json 并在 HTML/Word/JSON 报告中生成《豁免项及审批理由清单》）；
   - “分析 -> 安全自动修复预览”提供 Unified Diff 预览与一键落盘；“与历史 JSON 报告对比”支持增量回归追踪。

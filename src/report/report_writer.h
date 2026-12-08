@@ -21,4 +21,7 @@ void writeLineStatisticsCsv(const analysis::AnalysisResult& result, std::ostream
 // Renders a self-contained top-down layered SVG hierarchy topology graph of design units.
 [[nodiscard]] std::string renderHierarchySvg(const analysis::AnalysisResult& result, bool dark = false);
 
+// Renders an elaborated whitebox/blackbox design hierarchy XML document (`hierarchy.xml`).
+[[nodiscard]] std::string renderHierarchyXml(const analysis::AnalysisResult& result);
+
 } // namespace fpga::report

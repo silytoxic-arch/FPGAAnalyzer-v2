@@ -6,6 +6,7 @@
 #include "analysis/report_diff.h"
 #include "analysis/rule_catalog.h"
 #include "analysis/rule_localization.h"
+#include "analysis/ruleset_io.h"
 #include "analysis/standard_profiles.h"
 #include "analysis/waiver_store.h"
 #include "report/problem_descriptions.h"
@@ -231,10 +232,15 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
             }
             out << analysis::standardRuleDisplayId(detail->clauseId) << '\n'
                 << "判定方式：" << analysis::standardAssessmentModeName(detail->assessmentMode) << '\n'
+                << "检测层次：" << analysis::standardRuleFactLayer(detail->clauseId) << '\n'
                 << "规则摘要：" << detail->summary << '\n'
                 << example->compliant << '\n'
                 << example->violating << '\n'
                 << "证据：" << example->evidenceBasis << '\n';
+            const auto [badCode, goodCode] = analysis::findStandardRuleCodeSnippets(detail->clauseId);
+            if (!badCode.empty() && !goodCode.empty()) {
+                out << "--- 违规示例 ---\n" << badCode << "\n--- 合规示例 ---\n" << goodCode << '\n';
+            }
             return 0;
         }
         err << "仅支持标准规则编号 R-X-X、A-X-X；请使用 --list-standard-rules 查看。\n";
@@ -275,6 +281,9 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
     std::optional<std::filesystem::path> waiversPath = std::move(config.waivers);
     std::optional<std::filesystem::path> compareReportPath;
     std::optional<std::filesystem::path> cacheDirPath;
+    std::optional<std::filesystem::path> rulesetPath;
+    std::optional<std::filesystem::path> exportRulesetPath;
+    std::optional<std::filesystem::path> exportHierarchyXmlPath;
     std::optional<std::string> diffBaseRef;
     bool failOnRegression = false;
     bool fixDryRun = false;
@@ -330,7 +339,8 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
                    arg == "--include-dir" || arg == "-I" || arg == "--define" || arg == "-D" ||
                    arg == "--severity" || arg == "--constraints" || arg == "--eda-project" ||
                    arg == "--waivers" || arg == "--diff-base" || arg == "--compare-report" ||
-                   arg == "--cache-dir") {
+                   arg == "--cache-dir" || arg == "--yosys-path" || arg == "--ruleset" ||
+                   arg == "--export-ruleset" || arg == "--export-hierarchy-xml") {
             ++i;
         }
     }
@@ -349,6 +359,21 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
         } else if (arguments[i] == "--cache-dir") {
             if (++i == arguments.size()) { err << "--cache-dir 缺少缓存目录路径。\n"; return 2; }
             cacheDirPath = core::pathFromUtf8(arguments[i]);
+        } else if (arguments[i] == "--yosys") {
+            analysisOptions.enableYosysBackend = true;
+        } else if (arguments[i] == "--yosys-path") {
+            if (++i == arguments.size()) { err << "--yosys-path 缺少可执行文件路径。\n"; return 2; }
+            analysisOptions.enableYosysBackend = true;
+            analysisOptions.yosysPath = core::pathFromUtf8(arguments[i]);
+        } else if (arguments[i] == "--ruleset") {
+            if (++i == arguments.size()) { err << "--ruleset 缺少规则集文件路径。\n"; return 2; }
+            rulesetPath = core::pathFromUtf8(arguments[i]);
+        } else if (arguments[i] == "--export-ruleset") {
+            if (++i == arguments.size()) { err << "--export-ruleset 缺少输出路径。\n"; return 2; }
+            exportRulesetPath = core::pathFromUtf8(arguments[i]);
+        } else if (arguments[i] == "--export-hierarchy-xml") {
+            if (++i == arguments.size()) { err << "--export-hierarchy-xml 缺少输出路径。\n"; return 2; }
+            exportHierarchyXmlPath = core::pathFromUtf8(arguments[i]);
         } else if (arguments[i] == "--fix-dry-run") {
             fixDryRun = true;
         } else if (arguments[i] == "--fix-apply") {
@@ -526,6 +551,26 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
             inputs.push_back(core::pathFromUtf8(arguments[i]));
         }
     }
+    if (exportRulesetPath && inputs.empty()) {
+        auto prof = analysis::buildRulesetFromOptions(analysisOptions, analysisOptions.standardId);
+        if (rulesetPath) {
+            std::string rsErr;
+            if (const auto loaded = analysis::loadRulesetFile(*rulesetPath, &rsErr)) {
+                prof = *loaded;
+            } else {
+                err << rsErr << '\n';
+                return 2;
+            }
+        }
+        std::string saveErr;
+        if (!analysis::saveRulesetFile(*exportRulesetPath, prof, &saveErr)) {
+            err << saveErr << '\n';
+            return 2;
+        }
+        out << "已导出规则集至：" << core::pathToUtf8(*exportRulesetPath)
+            << "（共 " << prof.rules.size() << " 条规则）\n";
+        return 0;
+    }
     if (inputs.empty()) {
         err << "未提供 HDL 输入。请使用 --help 查看帮助。\n";
         return 2;
@@ -539,6 +584,23 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
         if(!analysisOptions.severityOverrides.empty()) {err << "Verilog 规则等级固定：R 类为错误，A 类为建议，不能覆盖。\n";return 2;}
     }
 #endif
+    if (rulesetPath) {
+        std::string rsErr;
+        const auto loaded = analysis::loadRulesetFile(*rulesetPath, &rsErr);
+        if (!loaded) {
+            err << rsErr << '\n';
+            return 2;
+        }
+        analysis::applyRulesetToOptions(*loaded, analysisOptions);
+    }
+    if (exportRulesetPath) {
+        const auto prof = analysis::buildRulesetFromOptions(analysisOptions, analysisOptions.standardId);
+        std::string saveErr;
+        if (!analysis::saveRulesetFile(*exportRulesetPath, prof, &saveErr)) {
+            err << saveErr << '\n';
+            return 2;
+        }
+    }
     if (analysisOptions.countOnly) {
         if (explicitBaseline || writeBaselinePath) {
             err << "--line-count 不能与 --baseline 或 --write-baseline 同时使用。\n";
@@ -636,6 +698,14 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
 
     const analysis::Analyzer analyzer(std::move(analysisOptions));
     auto result = analyzer.analyzePaths(inputs);
+    if (exportHierarchyXmlPath) {
+        std::ofstream hxml(*exportHierarchyXmlPath, std::ios::binary | std::ios::trunc);
+        if (!hxml) {
+            err << "无法写入层次结构 XML：" << core::pathToUtf8(*exportHierarchyXmlPath) << '\n';
+            return 2;
+        }
+        hxml << report::renderHierarchyXml(result);
+    }
     if (fixDryRun || fixApply) {
         const auto plan = analysis::buildAutoFixPlan(result);
         std::ofstream fixOutFile;

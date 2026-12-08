@@ -6,6 +6,7 @@
 #include "analysis/rule_catalog.h"
 #include "analysis/standard_evaluator.h"
 #include "analysis/standard_profiles.h"
+#include "analysis/yosys_backend.h"
 #include "project/constraints.h"
 #include "parser/frontend_preprocessor.h"
 #include "parser/frontend_source_view.h"
@@ -1256,6 +1257,21 @@ std::vector<std::optional<parser::FrontendPreprocessorResult>> prepareFrontendIn
 }
 
 void applyPostStandardFilters(AnalysisResult& result, const AnalysisOptions& options) {
+    if (!options.severityOverrides.empty()) {
+        std::unordered_map<std::string, Severity> overrides;
+        for (const auto& ov : options.severityOverrides) overrides[ov.ruleId] = ov.severity;
+        for (auto& v : result.violations) {
+            if (const auto it = overrides.find(v.ruleId); it != overrides.end()) {
+                v.severity = it->second;
+            } else {
+                const auto pubId = standardRuleDisplayId(v.ruleId);
+                if (const auto it2 = overrides.find(pubId); it2 != overrides.end()) {
+                    v.severity = it2->second;
+                }
+            }
+        }
+        result.severityOverrides = options.severityOverrides;
+    }
     if (options.mandatoryOnly) {
         std::unordered_set<std::string_view> compulsoryClauses;
         for (const auto& entry : standardRuleInventory()) {
@@ -1749,6 +1765,11 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
     applyStandardProfile(combined,sources,options_,frontendViews,std::move(boundProject.structure));
     if (options_.standardId.empty()) {
         populateGenericVisualSummaries(sources, projectConstraintsPtr, combined);
+    }
+    if (options_.enableYosysBackend) {
+        const auto yosysReport = runYosysNetlistEnhancement(sources, options_, combined);
+        combined.yosysBackendExecuted = yosysReport.executed;
+        combined.yosysBackendStatus = yosysReport.statusMessage;
     }
     applyPostStandardFilters(combined, options_);
     std::ranges::sort(combined.violations, [](const Violation& a, const Violation& b) {

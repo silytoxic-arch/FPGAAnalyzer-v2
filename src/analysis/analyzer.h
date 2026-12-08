@@ -24,6 +24,7 @@ namespace fpga::analysis {
 struct RuleSeverityOverride {
     std::string ruleId;
     Severity severity{Severity::Warning};
+    bool operator==(const RuleSeverityOverride&) const = default;
 };
 
 enum class StandardRuleState { Passed, Violated, ProjectContextRequired, ManualReviewRequired };
@@ -103,6 +104,8 @@ struct AnalysisOptions {
     std::vector<StructuredWaiver> waivers;
     bool mandatoryOnly{false};
     bool enableIncrementalCache{false};
+    bool enableYosysBackend{false};
+    std::optional<std::filesystem::path> yosysPath;
 };
 
 struct AnalysisResult {
@@ -122,6 +125,8 @@ struct AnalysisResult {
     std::size_t baselinedViolations{0};
     std::size_t cacheHits{0};
     std::size_t cacheMisses{0};
+    bool yosysBackendExecuted{false};
+    std::string yosysBackendStatus;
     std::vector<RuleSeverityOverride> severityOverrides;
     std::string standardId;
     std::vector<StandardRuleAssessment> standardAssessments;
