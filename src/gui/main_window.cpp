@@ -1,0 +1,1840 @@
+#include "gui/main_window.h"
+#include "gui/studio_widgets.h"
+#include "gui/v2_dialogs.h"
+#include "gui/win32_window_theme.h"
+
+#include "analysis/auto_fixer.h"
+#include "analysis/baseline.h"
+#include "analysis/report_diff.h"
+#include "analysis/rule_localization.h"
+#include "analysis/standard_profiles.h"
+#include "analysis/waiver_store.h"
+#include "core/application_info.h"
+#include "project/config_file.h"
+#include "project/eda_project_importer.h"
+#include "project/file_list.h"
+#include "report/report_writer.h"
+#include "report/problem_descriptions.h"
+
+#include <QAction>
+#include <QBrush>
+#include <QClipboard>
+#include <QColor>
+#include <QComboBox>
+#include <QDir>
+#include <QApplication>
+#include <QActionGroup>
+#include <QStyleHints>
+#include <QDialog>
+#include <QCheckBox>
+#include <QLineEdit>
+#include <QTabBar>
+#include <QSignalBlocker>
+#include <QDockWidget>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileSystemModel>
+#include <QFrame>
+#include <QFileInfo>
+#include <QFont>
+#include <QFontDatabase>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLocale>
+#include <QPushButton>
+#include <QStackedWidget>
+#include <QSplitter>
+#include <QButtonGroup>
+#include <QHeaderView>
+#include <QMenuBar>
+#include <QMessageBox>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPaintEvent>
+#include <QKeySequence>
+#include <QPlainTextEdit>
+#include <QSaveFile>
+#include <QScreen>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QStatusBar>
+#include <QTableWidget>
+#include <QTimer>
+#include <QTextBlock>
+#include <QTextCursor>
+#include <QTextDocument>
+#include <QToolBar>
+#include <QTreeWidget>
+#include <QTreeWidgetItem>
+#include <QtConcurrentRun>
+
+#include <filesystem>
+#include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <limits>
+#include <sstream>
+#include <string_view>
+#include <utility>
+
+namespace fpga::gui {
+namespace {
+
+constexpr int FilePathRole = Qt::UserRole + 1;
+constexpr int LineRole = Qt::UserRole + 2;
+constexpr int ViolationIndexRole = Qt::UserRole + 3;
+class SeverityItem final : public QTableWidgetItem {
+public:
+    SeverityItem(const QString& label, analysis::Severity level):QTableWidgetItem(label) {
+        int rank=4;
+        switch(level){case analysis::Severity::Critical:rank=0;break;case analysis::Severity::Error:rank=1;break;
+        case analysis::Severity::Warning:rank=2;break;case analysis::Severity::Suggestion:rank=3;break;case analysis::Severity::Info:break;}
+        setData(Qt::UserRole+4,rank);
+    }
+    bool operator<(const QTableWidgetItem& other)const override {
+        const auto rank=data(Qt::UserRole+4).toInt(), right=other.data(Qt::UserRole+4).toInt();
+        return rank!=right ? rank<right : data(ViolationIndexRole).toULongLong()<other.data(ViolationIndexRole).toULongLong();
+    }
+};
+
+
+// Aggregate rows stay above files for either sort direction and every column.
+class StatisticsItem final : public QTableWidgetItem {
+public:
+    StatisticsItem(const QString& text, int summaryOrder)
+        : QTableWidgetItem(text), summaryOrder_(summaryOrder) {}
+    bool operator<(const QTableWidgetItem& other) const override {
+        const auto* right = dynamic_cast<const StatisticsItem*>(&other);
+        if (right && summaryOrder_ != right->summaryOrder_) {
+            const auto* table = tableWidget();
+            const bool descending = table && table->horizontalHeader()->sortIndicatorOrder() == Qt::DescendingOrder;
+            return descending ? summaryOrder_ > right->summaryOrder_ : summaryOrder_ < right->summaryOrder_;
+        }
+        return QTableWidgetItem::operator<(other);
+    }
+private:
+    int summaryOrder_;
+};
+
+// Resize the actual section on every pointer move. Retain the viewport offset
+// when the content shrinks at the right edge, so the border follows the pointer
+// instead of jumping as the scrollbar range clamps. Ordinary scrolling or a
+// viewport resize releases the temporary trailing space.
+class ColumnResizeHeader final : public QHeaderView {
+public:
+    explicit ColumnResizeHeader(QWidget* parent) : QHeaderView(Qt::Horizontal, parent),
+        table_(qobject_cast<QTableWidget*>(parent)) {
+        setLayoutDirection(Qt::LeftToRight);
+        setMouseTracking(true);
+        setSectionResizeMode(QHeaderView::Interactive);
+        setStretchLastSection(false);
+        setCascadingSectionResizes(false);
+        setSectionsMovable(false);
+        if (table_) {
+            auto* scroll = table_->horizontalScrollBar();
+            connect(scroll, &QScrollBar::rangeChanged, this, [this, scroll](int, int maximum) {
+                if (!adjustingScroll_ && preservedOffset_ >= 0 && maximum < preservedOffset_) {
+                    adjustingScroll_ = true;
+                    scroll->setMaximum(preservedOffset_);
+                    scroll->setValue(preservedOffset_);
+                    adjustingScroll_ = false;
+                }
+            });
+            connect(scroll, &QScrollBar::valueChanged, this, [this](int value) {
+                if (!adjustingScroll_ && resizingColumn_ < 0 && preservedOffset_ >= 0 &&
+                    value != preservedOffset_) {
+                    preservedOffset_ = -1;
+                    QTimer::singleShot(0, this, [this] { table_->doItemsLayout(); });
+                }
+            });
+        }
+    }
+protected:
+    void mousePressEvent(QMouseEvent* event) override {
+        if (event->button() == Qt::LeftButton) {
+            const int column = boundaryAt(qRound(event->position().x()));
+            if (column >= 0) {
+                resizingColumn_ = column;
+                dragStartGlobalX_ = event->globalPosition().x();
+                dragStartWidth_ = sectionSize(column);
+                preservedOffset_ = table_ ? table_->horizontalScrollBar()->value() : -1;
+                event->accept();
+                return;
+            }
+        }
+        QHeaderView::mousePressEvent(event);
+    }
+    void mouseMoveEvent(QMouseEvent* event) override {
+        if (resizingColumn_ >= 0) {
+            resizeAt(event->globalPosition().x());
+            event->accept();
+            return;
+        }
+        if (boundaryAt(qRound(event->position().x())) >= 0) {
+            viewport()->setCursor(Qt::SplitHCursor);
+            event->accept();
+            return;
+        }
+        viewport()->unsetCursor();
+        QHeaderView::mouseMoveEvent(event);
+    }
+    void mouseReleaseEvent(QMouseEvent* event) override {
+        if (resizingColumn_ >= 0 && event->button() == Qt::LeftButton) {
+            resizeAt(event->globalPosition().x());
+            resizingColumn_ = -1;
+            event->accept();
+            return;
+        }
+        QHeaderView::mouseReleaseEvent(event);
+    }
+    void resizeEvent(QResizeEvent* event) override {
+        if (resizingColumn_ < 0) preservedOffset_ = -1;
+        QHeaderView::resizeEvent(event);
+    }
+    void leaveEvent(QEvent* event) override {
+        if (resizingColumn_ < 0) viewport()->unsetCursor();
+        QHeaderView::leaveEvent(event);
+    }
+private:
+    void resizeAt(qreal globalX) {
+        const int width = std::clamp(dragStartWidth_ + qRound(globalX - dragStartGlobalX_),
+                                     minimumSectionSize(), maximumSectionSize());
+        resizeSection(resizingColumn_, width);
+        if (table_) {
+            if (preservedOffset_ >= 0) {
+                adjustingScroll_ = true;
+                table_->horizontalScrollBar()->setValue(preservedOffset_);
+                adjustingScroll_ = false;
+            }
+            table_->viewport()->update();
+        }
+    }
+    int boundaryAt(int x) const {
+        constexpr int hitRadius = 8;
+        for (int visual = 0; visual < count(); ++visual) {
+            const int column = logicalIndex(visual);
+            if (isSectionHidden(column)) continue;
+            const int right = sectionViewportPosition(column) + sectionSize(column);
+            if (right >= 0 && right <= viewport()->width() && std::abs(x - right) <= hitRadius)
+                return column;
+        }
+        return -1;
+    }
+    QTableWidget* table_{};
+    int resizingColumn_{-1};
+    int preservedOffset_{-1};
+    qreal dragStartGlobalX_{};
+    int dragStartWidth_{};
+    bool adjustingScroll_{};
+};
+
+// QTableWidget stops painting cell dividers after the last data row. Keep the
+// column boundaries visible across the entire result frame, including when a
+// scan returns no rows, so the draggable header edges have a clear target.
+class ResultTable final : public QTableWidget {
+public:
+    ResultTable(int rows, int columns, QWidget* parent) : QTableWidget(rows, columns, parent) {}
+
+protected:
+    void paintEvent(QPaintEvent* event) override {
+        QTableWidget::paintEvent(event);
+        if (!showGrid()) return;
+        const int filledBottom = rowCount() > 0
+            ? rowViewportPosition(rowCount() - 1) + rowHeight(rowCount() - 1)
+            : 0;
+        if (filledBottom >= viewport()->height()) return;
+        QPainter painter(viewport());
+        painter.setClipRect(event->rect());
+        painter.setPen(QColor(palette().color(QPalette::Window).lightness()<128?"#414147":"#d8d9df"));
+        for (int column = 0; column < columnCount(); ++column) {
+            if (isColumnHidden(column)) continue;
+            const int edge = columnViewportPosition(column) + columnWidth(column) - 1;
+            if (edge >= 0 && edge < viewport()->width())
+                painter.drawLine(edge, std::max(0, filledBottom), edge, viewport()->height() - 1);
+        }
+        const int rowHeight = verticalHeader()->defaultSectionSize();
+        if (rowHeight > 0) {
+            for (int y = std::max(0, filledBottom) + rowHeight - 1;
+                 y < viewport()->height(); y += rowHeight)
+                painter.drawLine(0, y, viewport()->width() - 1, y);
+        }
+    }
+};
+
+QString chineseRuleSummary(std::string_view ruleId) {
+    if (const auto detail = analysis::findStandardRuleDetail(ruleId)) {
+        return QString::fromUtf8(detail->summary.data(), static_cast<int>(detail->summary.size()));
+    }
+    const auto summary = analysis::chineseRuleSummary(ruleId);
+    return QString::fromUtf8(summary.data(), static_cast<int>(summary.size()));
+}
+
+std::filesystem::path filesystemPath(const QString& path) {
+#ifdef _WIN32
+    return std::filesystem::path(path.toStdWString());
+#else
+    return std::filesystem::path(path.toUtf8().constData());
+#endif
+}
+
+QString displayPath(const std::filesystem::path& path) {
+#ifdef _WIN32
+    return QString::fromStdWString(path.wstring());
+#else
+    const auto value = path.string();
+    return QString::fromUtf8(value.data(), static_cast<int>(value.size()));
+#endif
+}
+
+QString severityText(analysis::Severity severity) {
+    switch (severity) {
+    case analysis::Severity::Critical: return QStringLiteral("严重");
+    case analysis::Severity::Error: return QStringLiteral("错误");
+    case analysis::Severity::Warning: return QStringLiteral("警告");
+    case analysis::Severity::Suggestion: return QStringLiteral("建议");
+    case analysis::Severity::Info: return QStringLiteral("提示");
+    }
+    return {};
+}
+
+QString designUnitKindText(parser::DesignUnitKind kind) {
+    switch (kind) {
+    case parser::DesignUnitKind::VerilogModule: return QStringLiteral("Verilog 模块");
+    case parser::DesignUnitKind::VhdlEntity: return QStringLiteral("VHDL 实体");
+    }
+    return QStringLiteral("未知");
+}
+
+QString portDirectionText(parser::PortDirection direction) {
+    switch (direction) {
+    case parser::PortDirection::Input: return QStringLiteral("输入");
+    case parser::PortDirection::Output: return QStringLiteral("输出");
+    case parser::PortDirection::Inout: return QStringLiteral("双向");
+    case parser::PortDirection::Unknown: return QStringLiteral("未知");
+    }
+    return QStringLiteral("未知");
+}
+
+QColor severityColor(analysis::Severity severity) {
+    switch (severity) {
+    case analysis::Severity::Critical:
+    case analysis::Severity::Error: return QColor("#AD4D47");
+    case analysis::Severity::Warning: return QColor("#986528");
+    case analysis::Severity::Suggestion:
+    case analysis::Severity::Info: return QColor("#49645B");
+    }
+    return {};
+}
+
+QStringList splitListField(const QString& text, bool splitSpaces) {
+    QString normalized = text;
+    normalized.replace(QChar(';'), QChar(','));
+    normalized.replace(QChar('\n'), QChar(','));
+    if (splitSpaces) normalized.replace(QChar(' '), QChar(','));
+    QStringList items;
+    for (const auto& part : normalized.split(QChar(','), Qt::SkipEmptyParts)) {
+        const auto trimmed = part.trimmed();
+        if (!trimmed.isEmpty()) items.push_back(trimmed);
+    }
+    return items;
+}
+
+analysis::AnalysisResult analyzeProject(const QString& projectPath, const QStringList& sourcePaths,
+                                       const QString& standardId,
+                                       const GuiProjectOverrides& overrides) {
+    const auto root = filesystemPath(projectPath);
+    analysis::AnalysisOptions options;
+    options.standardId = standardId.toStdString();
+    std::optional<std::filesystem::path> baselinePath;
+    std::vector<std::filesystem::path> fileListInputs;
+    const auto configPath = root / ".fpga-lint.conf";
+    std::error_code error;
+    if (std::filesystem::is_regular_file(configPath, error)) {
+        auto loaded = project::loadConfigFile(configPath);
+        if (!loaded.errors.empty()) {
+            analysis::AnalysisResult result;
+            result.errors = std::move(loaded.errors);
+            return result;
+        }
+        options = std::move(loaded.config.analysis);
+        options.standardId = standardId.toStdString();
+        baselinePath = std::move(loaded.config.baseline);
+        for (const auto& fileList : loaded.config.fileLists) {
+            auto list = project::loadFileList(fileList);
+            if (!list.errors.empty()) {
+                analysis::AnalysisResult result;
+                result.errors = std::move(list.errors);
+                return result;
+            }
+            fileListInputs.insert(fileListInputs.end(),
+                std::make_move_iterator(list.inputs.begin()),
+                std::make_move_iterator(list.inputs.end()));
+            options.includeDirectories.insert(options.includeDirectories.end(),
+                std::make_move_iterator(list.includeDirectories.begin()),
+                std::make_move_iterator(list.includeDirectories.end()));
+            options.defines.insert(options.defines.end(),
+                std::make_move_iterator(list.defines.begin()),
+                std::make_move_iterator(list.defines.end()));
+        }
+    }
+    // Apply explicit GUI project overrides on top of .fpga-lint.conf defaults.
+    if (!overrides.topModule.trimmed().isEmpty()) {
+        options.topModule = overrides.topModule.trimmed().toStdString();
+    }
+    for (const auto& dir : splitListField(overrides.includeDirs, false)) {
+        auto path = filesystemPath(dir);
+        if (path.is_relative()) path = root / path;
+        options.includeDirectories.push_back(path.lexically_normal());
+    }
+    for (const auto& macro : splitListField(overrides.defines, true)) {
+        options.defines.push_back(macro.toStdString());
+    }
+    for (const auto& box : splitListField(overrides.blackBoxes, true)) {
+        options.blackBoxes.push_back(box.toStdString());
+    }
+    for (const auto& rule : splitListField(overrides.disabledRules, true)) {
+        options.disabledRules.push_back(rule.toStdString());
+    }
+    if (overrides.fsmPriority != analysis::FsmOptimizationPriority::Unspecified) {
+        options.fsmOptimizationPriority = overrides.fsmPriority;
+    }
+    if (overrides.fpgaTechnology != analysis::FpgaTechnology::Unspecified) {
+        options.powerOnPolicy.technology = overrides.fpgaTechnology;
+    }
+    if (overrides.acceptInitialBlocks.has_value()) {
+        options.powerOnPolicy.acceptInitialBlocks = overrides.acceptInitialBlocks;
+    }
+    for (const auto& cpath : splitListField(overrides.constraintFiles, false)) {
+        auto path = filesystemPath(cpath);
+        if (path.is_relative()) path = root / path;
+        options.constraintFiles.push_back(path.lexically_normal());
+    }
+    options.mandatoryOnly = overrides.mandatoryOnly;
+    options.enableIncrementalCache = overrides.enableIncrementalCache;
+    std::optional<std::filesystem::path> waiversFile;
+    if (!overrides.waiversPath.trimmed().isEmpty()) {
+        auto wpath = filesystemPath(overrides.waiversPath.trimmed());
+        if (wpath.is_relative()) wpath = root / wpath;
+        waiversFile = wpath.lexically_normal();
+    } else if (std::filesystem::is_regular_file(root / ".fpga-waivers.json", error)) {
+        waiversFile = root / ".fpga-waivers.json";
+    }
+    if (waiversFile) {
+        auto loadedWaivers = analysis::loadWaiverFile(*waiversFile);
+        if (!loadedWaivers.errors.empty()) {
+            analysis::AnalysisResult werr;
+            werr.errors = std::move(loadedWaivers.errors);
+            return werr;
+        }
+        options.waivers.insert(options.waivers.end(),
+            std::make_move_iterator(loadedWaivers.waivers.begin()),
+            std::make_move_iterator(loadedWaivers.waivers.end()));
+    }
+    if(options.standardId=="GJB10157-2021") {
+        for(const auto& id:options.disabledRules)if(id!="all"&&
+            (!(id.starts_with("R-")||id.starts_with("A-"))||!analysis::findStandardRuleDetail("gjb10157",id))) {
+            analysis::AnalysisResult invalid;invalid.errors.push_back("Verilog 配置仅接受 R-X-X、A-X-X 标准规则编号。");return invalid;
+        }
+        if(!options.severityOverrides.empty()){analysis::AnalysisResult invalid;invalid.errors.push_back("Verilog 规则等级固定为错误或建议，请移除配置文件中的等级覆盖。");return invalid;}
+    }
+    std::vector<std::filesystem::path> inputs;
+    for (const auto& path : sourcePaths) inputs.push_back(filesystemPath(path));
+    if (inputs.empty()) {
+        if (!fileListInputs.empty()) inputs = std::move(fileListInputs);
+        else inputs.push_back(root); // Legacy directory/CLI startup compatibility.
+    }
+    auto result = analysis::Analyzer(std::move(options)).analyzePaths(inputs);
+    if (baselinePath) {
+        auto baseline = analysis::loadBaseline(*baselinePath);
+        if (!baseline.errors.empty()) {
+            result.errors.insert(result.errors.end(), baseline.errors.begin(), baseline.errors.end());
+        } else {
+            analysis::applyBaseline(result, baseline.entries);
+        }
+    }
+    return result;
+}
+
+} // namespace
+
+MainWindow::~MainWindow() {
+    disconnect(&analysisWatcher_, nullptr, this, nullptr);
+    if (analysisWatcher_.isRunning()) {
+        analysisWatcher_.waitForFinished();
+    }
+}
+
+MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
+    const auto info = application_info();
+    setWindowTitle(QString::fromUtf8(info.name.data(), static_cast<int>(info.name.size())));
+    resize(1440, 940);
+    setMinimumSize(980, 680);
+
+    sourceEditor_ = new SourceEditor(this);
+    sourceEditor_->setObjectName("sourceEditor");
+    sourceEditor_->setReadOnly(true);
+    sourceEditor_->setLineWrapMode(QPlainTextEdit::NoWrap);
+    sourceEditor_->setPlaceholderText(tr("选择 RTL 源码文件后即可分析；支持多选 Verilog、SystemVerilog 和 VHDL。"));
+    sourceEditor_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+
+    projectTree_ = new QTreeWidget(this);
+    projectTree_->setObjectName("projectTree");
+    projectTree_->setColumnCount(3);
+    projectTree_->setHeaderLabels({tr("设计单元 / 实例"), tr("类型"), tr("源文件")});
+    projectTree_->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    projectTree_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    projectTree_->header()->setSectionResizeMode(2, QHeaderView::Stretch);
+    auto* emptyRoot = new QTreeWidgetItem(projectTree_, {tr("尚未加载工程")});
+    emptyRoot->setFlags(Qt::NoItemFlags);
+    projectTree_->setHeaderHidden(true);
+    projectTree_->setColumnHidden(1, true);
+    projectTree_->setColumnHidden(2, true);
+
+    problemsTable_ = new ResultTable(0, 6, this);
+    problemsTable_->setObjectName("problemsTable");
+    problemsTable_->setLayoutDirection(Qt::LeftToRight);
+    problemsTable_->setHorizontalHeader(new ColumnResizeHeader(problemsTable_));
+    problemsTable_->setHorizontalHeaderLabels(
+        {tr("级别"), tr("规则"), tr("问题描述"), tr("单元 / 信号"), tr("文件"), tr("行号")});
+    problemsTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    problemsTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    problemsTable_->setSelectionMode(QAbstractItemView::SingleSelection);
+    problemsTable_->setSortingEnabled(true);
+    problemsTable_->horizontalHeader()->setMinimumSectionSize(48);
+    // Room for the required checkbox and the full severity label.
+    problemsTable_->setColumnWidth(0, 104);
+    problemsTable_->setColumnWidth(1, 110);
+    problemsTable_->setColumnWidth(2, 480);
+    problemsTable_->setColumnWidth(3, 120);
+    problemsTable_->setColumnWidth(4, 165);
+    problemsTable_->setColumnWidth(5, 55);
+    problemsTable_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+
+    statisticsTable_ = new ResultTable(0, 6, this);
+    statisticsTable_->setObjectName("statisticsTable");
+    statisticsTable_->setLayoutDirection(Qt::LeftToRight);
+    statisticsTable_->setHorizontalHeader(new ColumnResizeHeader(statisticsTable_));
+    statisticsTable_->setHorizontalHeaderLabels(
+        {tr("文件 / 语言汇总"), tr("语言 / 文件数"), tr("总行数"), tr("代码行"), tr("注释行"), tr("空白行")});
+    statisticsTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    statisticsTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    statisticsTable_->setSortingEnabled(true);
+    statisticsTable_->horizontalHeader()->setMinimumSectionSize(60);
+    statisticsTable_->setColumnWidth(0, 420);
+    statisticsTable_->setColumnWidth(1, 190);
+    for (int column = 2; column < 6; ++column) statisticsTable_->setColumnWidth(column, 125);
+    statisticsTable_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    statisticsTable_->setToolTip(tr("统计原始源码，包含条件编译分支。混合代码/注释行计为代码行；总行数 = 代码行 + 注释行 + 空白行。双击文件查看源码。语言汇总保持在顶部，点击表头对文件明细排序。"));
+
+    violationDetails_ = new QPlainTextEdit(this);
+    violationDetails_->setObjectName("violationDetails");
+    violationDetails_->setReadOnly(true);
+    violationDetails_->setPlaceholderText(tr("选择问题后可查看详细说明和修改建议。"));
+
+    auto* fileMenu = menuBar()->addMenu(tr("文件(&F)"));
+    openProjectAction_ = fileMenu->addAction(tr("打开 RTL 源码(&O)…"));
+    openProjectAction_->setObjectName("openProjectAction");
+    openProjectAction_->setShortcut(QKeySequence::Open);
+    importEdaAction_ = fileMenu->addAction(tr("导入 EDA 工程 (.xpr/.qsf/.prj)…"));
+    importEdaAction_->setObjectName("importEdaProjectAction");
+    fileMenu->addSeparator();
+    exportDescriptionsAction_ = fileMenu->addAction(tr("导出勾选问题描述（Word）…"));
+    exportDescriptionsAction_->setObjectName("exportDescriptionsAction");
+    exportDescriptionsAction_->setEnabled(false);
+    exportHtmlAction_ = fileMenu->addAction(tr("导出 HTML 报告(&H)…"));
+    exportSarifAction_ = fileMenu->addAction(tr("导出 SARIF 报告(&S)…"));
+    exportStatisticsAction_ = fileMenu->addAction(tr("导出行数统计 CSV(&C)…"));
+    exportStatisticsAction_->setEnabled(false);
+    exportHtmlAction_->setEnabled(false);
+    exportSarifAction_->setEnabled(false);
+    fileMenu->addSeparator();
+    auto* exitAction = fileMenu->addAction(tr("退出(&X)"));
+
+    auto* analysisMenu = menuBar()->addMenu(tr("分析(&A)"));
+    analyzeAction_ = analysisMenu->addAction(tr("运行分析(&R)"));
+    analyzeAction_->setObjectName("runAnalysisAction");
+    analyzeAction_->setEnabled(false);
+    analyzeAction_->setShortcut(QKeySequence(QStringLiteral("Ctrl+R")));
+    ruleTreeAction_ = analysisMenu->addAction(tr("可视化规则树配置…"));
+    ruleTreeAction_->setObjectName("ruleTreeAction");
+    ruleTreeAction_->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+R")));
+    autoFixAction_ = analysisMenu->addAction(tr("安全自动修复预览…"));
+    autoFixAction_->setObjectName("autoFixAction");
+    autoFixAction_->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+F")));
+    autoFixAction_->setEnabled(false);
+    waivedListAction_ = analysisMenu->addAction(tr("查看结构化豁免清单…"));
+    waivedListAction_->setObjectName("waivedListAction");
+    waivedListAction_->setEnabled(false);
+    compareReportAction_ = analysisMenu->addAction(tr("与历史 JSON 报告对比…"));
+    compareReportAction_->setObjectName("compareReportAction");
+    compareReportAction_->setEnabled(false);
+
+    auto* viewMenu = menuBar()->addMenu(tr("视图(&V)"));
+    designInsightsAction_ = viewMenu->addAction(tr("CDC 矩阵与 FSM 状态图…"));
+    designInsightsAction_->setObjectName("designInsightsAction");
+    designInsightsAction_->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+D")));
+    designInsightsAction_->setEnabled(false);
+    auto* helpMenu = menuBar()->addMenu(tr("帮助(&H)"));
+    auto* aboutAction = helpMenu->addAction(tr("关于(&B)"));
+
+    auto* workbench = new QWidget(this);
+    workbench->setObjectName("workbench");
+    auto* shell = new QHBoxLayout(workbench);
+    shell->setContentsMargins(0, 0, 0, 0);
+    shell->setSpacing(0);
+    auto* navigation = new QWidget(workbench);
+    navigation->setObjectName("navigation");
+    navigation->setMinimumWidth(180);
+    navigation->setMaximumWidth(320);
+    auto* nav = new QVBoxLayout(navigation);
+    nav->setContentsMargins(12, 22, 12, 16);
+    nav->setSpacing(12);
+    auto* brandRow = new QHBoxLayout;
+    auto* brandIcon = new QLabel(navigation);
+    brandIcon->setPixmap(QIcon(QStringLiteral(":/branding/app-icon.png")).pixmap(34,34));
+    auto* logo = new QLabel(QStringLiteral("HDL Analyzer"), navigation);
+    logo->setObjectName("brandTitle");
+    brandRow->addWidget(brandIcon);brandRow->addWidget(logo,1);
+    nav->addLayout(brandRow);
+    auto* productCaption=new QLabel(QStringLiteral("DESIGN WORKSPACE"),navigation);
+    productCaption->setObjectName("caption");nav->addWidget(productCaption);
+    auto* workspaceCaption = new QLabel(tr("工作空间"), navigation);
+    workspaceCaption->setObjectName("caption");
+    nav->addWidget(workspaceCaption);
+    projectName_ = new QLabel(tr("尚未加载工程"), navigation);
+    projectName_->setWordWrap(true);
+    nav->addWidget(projectName_);
+    nav->addSpacing(16);
+    pages_ = new QStackedWidget(workbench);
+    pages_->setObjectName("workspacePages");
+    auto* group = new QButtonGroup(this);
+    for (int page = 0; page < 2; ++page) {
+        const auto title = page == 0 ? tr("源码与问题") : tr("代码规模");
+        auto* button = new QPushButton(title, navigation);
+        button->setObjectName(page == 0 ? "analysisNavigation" : "statisticsNavigation");
+        button->setProperty("nav", true);
+        button->setCheckable(true);
+        group->addButton(button, page);
+        nav->addWidget(button);
+        auto* action = viewMenu->addAction(title);
+        connect(button, &QPushButton::clicked, this, [this, page] { pages_->setCurrentIndex(page); });
+        connect(action, &QAction::triggered, button, &QPushButton::click);
+        if (page == 0) button->setChecked(true);
+    }
+    connect(pages_, &QStackedWidget::currentChanged, this, [group](int page) { group->button(page)->setChecked(true); });
+    nav->addSpacing(24);
+    auto* hierarchyCaption = new QLabel(tr("设计层次"), navigation);
+    hierarchyCaption->setObjectName("caption");
+    projectTree_->setToolTip(tr("双击设计节点打开源文件。"));
+    nav->addWidget(hierarchyCaption);
+    nav->addWidget(projectTree_, 1);
+    auto* languageNote = new QLabel(QStringLiteral("Verilog / SystemVerilog / VHDL"), navigation);
+    languageNote->setStyleSheet("font-size: 11px;");
+    languageNote->hide();
+    auto* workspaceSplit=new QSplitter(Qt::Horizontal,workbench);
+    workspaceSplit->setObjectName("workspaceSplitter");workspaceSplit->setHandleWidth(2);
+    workspaceSplit->addWidget(navigation);workspaceSplit->addWidget(pages_);
+    workspaceSplit->setStretchFactor(0,0);workspaceSplit->setStretchFactor(1,1);workspaceSplit->setSizes({208,1230});
+    shell->addWidget(workspaceSplit);
+    auto* sidebarAction=viewMenu->addAction(tr("显示文件导航"));sidebarAction->setCheckable(true);sidebarAction->setChecked(true);
+    sidebarAction->setObjectName("toggleSidebarAction");
+    connect(sidebarAction,&QAction::toggled,navigation,&QWidget::setVisible);
+
+    const std::array titles{tr("源文件"), tr("实例"), tr("警告 / 错误"), tr("建议 / 提示"),
+                            tr("总行数"), tr("代码行"), tr("注释行"), tr("空白行")};
+    auto panel = [](const QString& title, QWidget* content) {
+        auto* widget = new QWidget;
+        widget->setObjectName("panel");
+        auto* layout = new QVBoxLayout(widget);
+        layout->setContentsMargins(0, 0, 0, 0);
+        auto* label = new QLabel(title);
+        label->setMargin(12);
+        label->setObjectName("panelTitle");
+        layout->setSpacing(0);
+        layout->addWidget(label);
+        layout->addWidget(content, 1);
+        return widget;
+    };
+    for (int page = 0; page < 2; ++page) {
+        auto* widget = new QWidget(pages_);
+        auto* layout = new QVBoxLayout(widget);
+        layout->setContentsMargins(16, 16, 16, 16);
+        layout->setSpacing(12);
+        auto* heading = new QHBoxLayout;
+        auto* label = new QLabel(page == 0 ? tr("分析工作台") : tr("代码规模"));
+        label->setObjectName("heading");
+        heading->addWidget(label, 1);
+        if (page == 0) {
+            heading->addWidget(new QLabel(tr("规则集")));
+            standardSelector_ = new RuleSetComboBox(widget);
+            standardSelector_->setObjectName("standardSelector");
+            standardSelector_->setToolTip(tr("选择分析规则集；菜单与界面外观保持一致。"));
+            heading->addWidget(standardSelector_);
+        }
+        for (auto* action : {openProjectAction_, analyzeAction_}) {
+            auto* button = new QPushButton(action == openProjectAction_ ? tr("打开 RTL 源码") : tr("运行分析"));
+            if (action == analyzeAction_) button->setObjectName("primary");
+            button->setEnabled(action->isEnabled());
+            connect(action, &QAction::changed, button, [action, button] { button->setEnabled(action->isEnabled()); });
+            connect(button, &QPushButton::clicked, action, &QAction::trigger);
+            heading->addWidget(button);
+        }
+        auto* settingsButton=new QPushButton(tr("分析配置"),widget);
+        settingsButton->setObjectName(page==0?"analysisSettingsButton":"statisticsSettingsButton");
+        connect(settingsButton,&QPushButton::clicked,this,&MainWindow::showAnalysisSettings);
+        heading->addWidget(settingsButton);
+        if (page == 0) {
+            auto* insightsBtn = new QPushButton(tr("CDC / FSM 视图"), widget);
+            insightsBtn->setObjectName("designInsightsButton");
+            insightsBtn->setEnabled(false);
+            connect(designInsightsAction_, &QAction::changed, insightsBtn,
+                    [this, insightsBtn] { insightsBtn->setEnabled(designInsightsAction_->isEnabled()); });
+            connect(insightsBtn, &QPushButton::clicked, designInsightsAction_, &QAction::trigger);
+            heading->addWidget(insightsBtn);
+
+            auto* ruleTreeBtn = new QPushButton(tr("规则树"), widget);
+            ruleTreeBtn->setObjectName("ruleTreeButton");
+            connect(ruleTreeBtn, &QPushButton::clicked, ruleTreeAction_, &QAction::trigger);
+            heading->addWidget(ruleTreeBtn);
+        }
+        layout->addLayout(heading);
+        auto* cards = new QHBoxLayout;
+        cards->setSpacing(16);
+        for (int i = page * 4; i < page * 4 + 4; ++i) {
+            auto* card = new QWidget;
+            card->setObjectName("metricCard");
+            card->setFixedHeight(82);
+            auto* cardLayout = new QVBoxLayout(card);
+            cardLayout->setContentsMargins(14, 8, 14, 8);
+            cardLayout->setSpacing(4);
+            auto* title = new QLabel(titles[i]);
+            title->setObjectName("caption");
+            metricValues_[i] = new QLabel(QStringLiteral("—"));
+            metricValues_[i]->setObjectName("metricValue");
+            metricNotes_[i] = new QLabel(tr("等待工程分析"));
+            metricNotes_[i]->setObjectName("caption");
+            cardLayout->addWidget(title);
+            cardLayout->addWidget(metricValues_[i]);
+            cardLayout->addWidget(metricNotes_[i]);
+            cards->addWidget(card, 1);
+        }
+        layout->addLayout(cards);
+        if (page == 0) {
+            auto* editorPanel = panel(tr("源码预览"), sourceEditor_);
+            editorPanel->setObjectName("codePanel");
+            sourceTitle_ = editorPanel->findChild<QLabel*>();
+            sourceTabs_=new QTabBar(editorPanel);sourceTabs_->setObjectName("sourceTabs");sourceTabs_->setDrawBase(false);sourceTabs_->setExpanding(false);sourceTabs_->setUsesScrollButtons(true);
+            static_cast<QVBoxLayout*>(editorPanel->layout())->insertWidget(1,sourceTabs_);
+            connect(sourceTabs_,&QTabBar::currentChanged,this,[this](int tab){if(tab>=0)loadSourceLocation(sourceTabs_->tabData(tab).toString(),1);});
+            auto* editorSplitter = new QSplitter(Qt::Horizontal);
+            editorSplitter->setHandleWidth(6);
+            editorSplitter->addWidget(editorPanel);
+            editorSplitter->addWidget(panel(tr("问题检查器"), violationDetails_));
+            editorSplitter->setStretchFactor(0, 3);
+            editorSplitter->setStretchFactor(1, 1);
+            editorSplitter->setSizes({850, 290});
+            editorSplitter->setObjectName("sourceInspectorSplitter");
+            auto* body = new QSplitter(Qt::Vertical);
+            body->setHandleWidth(6);
+            body->addWidget(editorSplitter);
+            auto* problemsPanel = new QFrame;
+            auto* problemsLayout = new QVBoxLayout(problemsPanel);
+            problemsLayout->setContentsMargins(0, 0, 0, 0);
+            problemsLayout->setSpacing(0);
+            auto* problemsTitle = new QLabel(tr("问题列表"), problemsPanel);
+            problemsTitle->setMargin(12);
+            problemsLayout->addWidget(problemsTitle);
+            auto* filters=new QHBoxLayout;filters->setContentsMargins(10,6,10,6);filters->setSpacing(4);
+            auto* filterGroup=new QButtonGroup(this);
+            const std::array filterNames{tr("全部"),tr("错误"),tr("警告"),tr("建议")};
+            for(int i=0;i<4;++i){auto* button=new QPushButton(filterNames[i]);button->setCheckable(true);button->setProperty("filter",true);button->setObjectName(QStringLiteral("severityFilter%1").arg(i));filterButtons_[i]=button;filterGroup->addButton(button,i);filters->addWidget(button);connect(button,&QPushButton::clicked,this,[this,i]{severityFilter_=i;filterProblems();});}
+            filterButtons_[0]->setChecked(true);
+            auto* checkVisible=new QPushButton(tr("勾选可见"));checkVisible->setObjectName("checkVisibleProblems");filters->addWidget(checkVisible);
+            connect(checkVisible,&QPushButton::clicked,this,[this]{const QSignalBlocker block(problemsTable_);for(int row=0;row<problemsTable_->rowCount();++row)if(!problemsTable_->isRowHidden(row))if(auto* cell=problemsTable_->item(row,0))cell->setCheckState(Qt::Checked);updateCheckedProblems();});
+            auto* clearChecked=new QPushButton(tr("清空勾选"));clearChecked->setObjectName("clearCheckedProblems");filters->addWidget(clearChecked);
+            connect(clearChecked,&QPushButton::clicked,this,[this]{const QSignalBlocker block(problemsTable_);for(int row=0;row<problemsTable_->rowCount();++row)if(auto* cell=problemsTable_->item(row,0))cell->setCheckState(Qt::Unchecked);updateCheckedProblems();});
+            auto* exportChecked=new QPushButton(tr("导出勾选"));exportChecked->setObjectName("exportCheckedProblems");exportChecked->setToolTip(tr("导出所有已勾选问题，包含筛选后隐藏的勾选项。"));exportChecked->setEnabled(false);filters->addWidget(exportChecked);
+            connect(exportChecked,&QPushButton::clicked,exportDescriptionsAction_,&QAction::trigger);
+            filters->addStretch();
+            problemSearch_=new QLineEdit;problemSearch_->setObjectName("problemSearch");problemSearch_->setPlaceholderText(tr("筛选规则、文件或问题"));problemSearch_->setAccessibleName(tr("筛选问题"));problemSearch_->setMaximumWidth(300);problemSearch_->setClearButtonEnabled(true);filters->addWidget(problemSearch_);
+            connect(problemSearch_,&QLineEdit::textChanged,this,[this]{filterProblems();});
+            problemsLayout->addLayout(filters);
+            problemsLayout->addWidget(problemsTable_, 1);
+            visibleProblemCount_=new QLabel(tr("尚无分析结果 · 选择 RTL 源码开始"));visibleProblemCount_->setObjectName("caption");visibleProblemCount_->setMargin(9);problemsLayout->addWidget(visibleProblemCount_);
+
+            problemsPanel->setObjectName("tablePanel");
+            problemsPanel->setAttribute(Qt::WA_StyledBackground, true);
+            problemsPanel->setFrameShape(QFrame::Box);
+            problemsPanel->setFrameShadow(QFrame::Plain);
+            problemsPanel->setLineWidth(1);
+            problemsTitle->setObjectName("tablePanelTitle");
+            body->addWidget(problemsPanel);
+            problemsTable_->setToolTip(tr("单击问题查看源码与修改建议；点击表头排序。"));
+            body->setSizes({370, 300});
+            body->setObjectName("sourceProblemsSplitter");
+            layout->addWidget(body, 1);
+        } else {
+            auto* notice = new QLabel(tr("统计口径   总行数 = 代码行 + 注释行 + 空白行；代码与注释混合的行计为代码行。"));
+            notice->setWordWrap(true);
+            notice->setObjectName("notice");
+            layout->addWidget(notice);
+            auto* statisticsPanel = new QFrame(widget);
+            statisticsPanel->setObjectName("statisticsPanel");
+            statisticsPanel->setAttribute(Qt::WA_StyledBackground, true);
+            statisticsPanel->setFrameShape(QFrame::Box);
+            statisticsPanel->setFrameShadow(QFrame::Plain);
+            statisticsPanel->setLineWidth(1);
+            auto* statisticsLayout = new QVBoxLayout(statisticsPanel);
+            statisticsLayout->setContentsMargins(0, 0, 0, 0);
+            statisticsLayout->setSpacing(0);
+            auto* titleBar = new QWidget(statisticsPanel);
+            titleBar->setObjectName("statisticsTitleBar");
+            auto* exports = new QHBoxLayout(titleBar);
+            exports->setContentsMargins(12, 6, 12, 6);
+            auto* statisticsTitle = new QLabel(tr("代码规模明细"), titleBar);
+            statisticsTitle->setObjectName("statisticsPanelTitle");
+            exports->addWidget(statisticsTitle, 1);
+            for (auto* action : {exportStatisticsAction_, exportHtmlAction_}) {
+                auto* button = new QPushButton(action == exportStatisticsAction_ ? tr("导出 CSV") : tr("导出 HTML"));
+                button->setEnabled(false);
+                connect(action, &QAction::changed, button, [action, button] { button->setEnabled(action->isEnabled()); });
+                connect(button, &QPushButton::clicked, action, &QAction::trigger);
+                exports->addWidget(button);
+            }
+            statisticsLayout->addWidget(titleBar);
+            statisticsLayout->addWidget(statisticsTable_);
+            layout->addWidget(statisticsPanel, 1);
+            auto* hint = new QLabel(tr("双击文件查看源码 · 结果可离线导出"));
+            hint->setObjectName("caption");
+            layout->addWidget(hint);
+        }
+        pages_->addWidget(widget);
+    }
+    for (auto* table : {problemsTable_, statisticsTable_}) {
+        table->setAlternatingRowColors(false);
+        table->setShowGrid(true);
+        table->setGridStyle(Qt::SolidLine);
+        table->setFrameShape(QFrame::Box);
+        table->setFrameShadow(QFrame::Plain);
+        table->setLineWidth(1);
+        table->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+        table->verticalHeader()->hide();
+        table->verticalHeader()->setDefaultSectionSize(34);
+        table->horizontalHeader()->setDefaultAlignment(Qt::AlignLeft|Qt::AlignVCenter);
+        table->horizontalHeader()->setToolTip(tr("拖动列标题右侧的分隔线：向左收窄，向右加宽；超出框体时使用底部滚动条。"));
+    }
+    setCentralWidget(workbench);
+    auto* settingsAction=analysisMenu->addAction(tr("分析配置…"));settingsAction->setObjectName("analysisSettingsAction");
+    connect(settingsAction,&QAction::triggered,this,&MainWindow::showAnalysisSettings);
+    auto* appearanceMenu=viewMenu->addMenu(tr("外观"));auto* appearanceGroup=new QActionGroup(this);
+    const QStringList appearances{tr("跟随系统"),tr("浅色"),tr("深色")};
+    for(int i=0;i<appearances.size();++i){auto* action=appearanceMenu->addAction(appearances[i]);action->setObjectName(QStringLiteral("appearance%1").arg(i));action->setCheckable(true);appearanceGroup->addAction(action);if(i==0)action->setChecked(true);connect(action,&QAction::triggered,this,[this,i]{applyAppearance(i);});}
+#if QT_VERSION >= QT_VERSION_CHECK(6,5,0)
+    connect(QGuiApplication::styleHints(),&QStyleHints::colorSchemeChanged,this,[this]{if(appearanceMode_==0)applyAppearance(0);});
+#endif
+    applyAppearance(0);
+
+    connect(openProjectAction_, &QAction::triggered, this, &MainWindow::openProject);
+    connect(importEdaAction_, &QAction::triggered, this, &MainWindow::importEdaProject);
+    connect(analyzeAction_, &QAction::triggered, this, &MainWindow::runAnalysis);
+    connect(ruleTreeAction_, &QAction::triggered, this, &MainWindow::showRuleTreeDialog);
+    connect(designInsightsAction_, &QAction::triggered, this, &MainWindow::showDesignInsights);
+    connect(autoFixAction_, &QAction::triggered, this, &MainWindow::showAutoFixDialog);
+    connect(waivedListAction_, &QAction::triggered, this, &MainWindow::showWaivedListDialog);
+    connect(compareReportAction_, &QAction::triggered, this, &MainWindow::showCompareReportDialog);
+    problemsTable_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(problemsTable_, &QWidget::customContextMenuRequested, this, &MainWindow::showProblemContextMenu);
+    connect(standardSelector_, &QComboBox::currentIndexChanged, this, [this] {
+        if (!projectPath_.isEmpty() && !analysisWatcher_.isRunning()) runAnalysis();
+    });
+    connect(exportDescriptionsAction_, &QAction::triggered, this, [this] { exportReport("docx"); });
+    connect(problemsTable_, &QTableWidget::itemChanged,this,[this]{updateCheckedProblems();});
+    connect(exportHtmlAction_, &QAction::triggered, this, [this] { exportReport("html"); });
+    connect(exportSarifAction_, &QAction::triggered, this, [this] { exportReport("sarif"); });
+    connect(exportStatisticsAction_, &QAction::triggered, this, [this] { exportReport("csv"); });
+    connect(statisticsTable_, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
+        const auto path = statisticsTable_->item(row, 0)->data(FilePathRole).toString();
+        if (!path.isEmpty()) loadSourceLocation(path, 1);
+    });
+    connect(exitAction, &QAction::triggered, this, &QWidget::close);
+    connect(aboutAction, &QAction::triggered, this, [this] {
+        const auto application = application_info();
+        const auto version = QString::fromUtf8(application.version.data(),
+                                               static_cast<int>(application.version.size()));
+        QMessageBox::about(this, tr("关于 FPGA HDL Static Analyzer"),
+            tr("FPGA HDL Static Analyzer %1\n支持多语言 HDL 代码检查、RTL 风险检查、设计层次分析和报告导出。")
+                .arg(version));
+    });
+    connect(&analysisWatcher_, &QFutureWatcher<analysis::AnalysisResult>::finished,
+            this, &MainWindow::analysisFinished);
+    connect(problemsTable_, &QTableWidget::cellActivated,
+            this, [this](int row, int) { showViolation(row); });
+    connect(problemsTable_, &QTableWidget::cellClicked,
+            this, [this](int row, int) { showViolation(row); });
+    connect(projectTree_, &QTreeWidget::itemActivated,
+            this, [this](QTreeWidgetItem* item, int) { openTreeLocation(item); });
+
+    statusBar()->showMessage(tr("就绪 — 请选择 RTL 源码文件开始分析（支持多选）"));
+}
+
+void MainWindow::applyAppearance(int mode) {
+    appearanceMode_=mode;
+    bool dark=mode==2;
+#if QT_VERSION >= QT_VERSION_CHECK(6,5,0)
+    if(mode==0)dark=QGuiApplication::styleHints()->colorScheme()==Qt::ColorScheme::Dark;
+#else
+    if(mode==0)dark=QApplication::palette().color(QPalette::Window).lightness()<128;
+#endif
+    QPalette colors=palette();
+    const QColor ink(dark?"#f5f5f7":"#1d1d1f"),surface(dark?"#1c1c1e":"#ffffff"),selection(dark?"#173653":"#eaf2ff"),accent(dark?"#72b7ff":"#0066cc");
+    colors.setColor(QPalette::Window,QColor(dark?"#111113":"#f5f5f7"));colors.setColor(QPalette::WindowText,ink);colors.setColor(QPalette::Text,ink);colors.setColor(QPalette::ButtonText,ink);colors.setColor(QPalette::Base,surface);colors.setColor(QPalette::Button,surface);colors.setColor(QPalette::AlternateBase,QColor(dark?"#242427":"#f1f2f5"));colors.setColor(QPalette::Highlight,accent);colors.setColor(QPalette::HighlightedText,dark?QColor("#111113"):QColor("#ffffff"));colors.setColor(QPalette::ToolTipBase,surface);colors.setColor(QPalette::ToolTipText,ink);
+    setPalette(colors);setStyleSheet(studioStyleSheet(dark));
+    applyNativeWindowTheme(this, dark);
+    for (auto* dlg : findChildren<QDialog*>()) {
+        if (dlg->isWindow()) applyNativeWindowTheme(dlg, dark);
+    }
+    static_cast<SourceEditor*>(sourceEditor_)->setDark(dark);
+    if(lastResult_)for(int row=0;row<problemsTable_->rowCount();++row) {
+        auto* cell=problemsTable_->item(row,0);if(!cell)continue;
+        const auto index=cell->data(ViolationIndexRole).toULongLong();if(index>=lastResult_->violations.size())continue;
+        const auto severity=lastResult_->violations[index].severity;
+        const QColor tone=severity==analysis::Severity::Critical||severity==analysis::Severity::Error?QColor(dark?"#ff9caa":"#b42332"):severity==analysis::Severity::Warning?QColor(dark?"#efc06a":"#885400"):accent;
+        cell->setForeground(tone);
+    }
+    for(auto* guide:findChildren<QFrame*>("columnResizeGuide"))guide->setStyleSheet(QStringLiteral("background: %1;").arg(accent.name()));
+    for(auto* combo:findChildren<QComboBox*>())if(auto* choice=dynamic_cast<RuleSetComboBox*>(combo))choice->setDark(dark);
+    sourceEditor_->viewport()->update();standardSelector_->update();
+}
+
+void MainWindow::showAnalysisSettings() {
+    if(auto* existing=findChild<QDialog*>("analysisSettingsDialog")){existing->raise();existing->activateWindow();return;}
+    auto* dialog=new QDialog(this);dialog->setObjectName("analysisSettingsDialog");dialog->setWindowTitle(tr("分析配置"));dialog->setAttribute(Qt::WA_DeleteOnClose);dialog->setMinimumWidth(560);
+    int maxDialogH = 660;
+    if (auto* scr = screen() ? screen() : QGuiApplication::primaryScreen()) {
+        maxDialogH = std::clamp(scr->availableGeometry().height() - 120, 480, 680);
+    }
+    dialog->resize(580, maxDialogH);
+
+    auto* outerLayout=new QVBoxLayout(dialog);outerLayout->setContentsMargins(24,20,24,18);outerLayout->setSpacing(10);
+    auto* heading=new QLabel(tr("分析配置"),dialog);heading->setObjectName("heading");outerLayout->addWidget(heading);
+    auto* description=new QLabel(tr("为当前工作空间选择规则集、工程上下文与显示选项（留空则沿用 .fpga-lint.conf）。"),dialog);description->setObjectName("caption");description->setWordWrap(true);outerLayout->addWidget(description);
+
+    auto* scrollArea = new QScrollArea(dialog);
+    scrollArea->setObjectName("analysisSettingsScrollArea");
+    scrollArea->setWidgetResizable(true);
+    scrollArea->setFrameShape(QFrame::NoFrame);
+    scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scrollArea->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    scrollArea->setStyleSheet(QStringLiteral("QScrollArea { background: transparent; border: 0; }"));
+
+    auto* formContainer = new QWidget(scrollArea);
+    formContainer->setStyleSheet(QStringLiteral("background: transparent;"));
+    auto* layout = new QVBoxLayout(formContainer);
+    layout->setContentsMargins(2, 4, 14, 6);
+    layout->setSpacing(10);
+
+    auto* label=new QLabel(tr("规则集"),formContainer);label->setObjectName("caption");layout->addWidget(label);
+    auto* choice=new RuleSetComboBox(formContainer);choice->setObjectName("dialogStandardSelector");choice->setDark(palette().color(QPalette::Window).lightness()<128);choice->setCurrentIndex(standardSelector_->currentIndex());choice->setEnabled(!analysisWatcher_.isRunning());layout->addWidget(choice);label->setBuddy(choice);
+
+    const auto addLineField = [&](const QString& title, const char* objectName,
+                                  const QString& placeholder, const QString& current) {
+        auto* fieldLabel = new QLabel(title, formContainer);
+        fieldLabel->setObjectName("caption");
+        layout->addWidget(fieldLabel);
+        auto* edit = new QLineEdit(current, formContainer);
+        edit->setObjectName(objectName);
+        edit->setPlaceholderText(placeholder);
+        edit->setEnabled(!analysisWatcher_.isRunning());
+        layout->addWidget(edit);
+        fieldLabel->setBuddy(edit);
+        return edit;
+    };
+    auto* topModuleEdit = addLineField(tr("顶层设计单元（--top-module）"), "topModuleEdit",
+        tr("例如：fpga_top（留空则自动推断）"), projectOverrides_.topModule);
+    auto* includeDirsEdit = addLineField(tr("头文件目录（-I，逗号或分号分隔）"), "includeDirsEdit",
+        tr("例如：rtl/inc; third_party/include"), projectOverrides_.includeDirs);
+    auto* definesEdit = addLineField(tr("预定义宏（-D，逗号或空格分隔）"), "definesEdit",
+        tr("例如：SYNTHESIS=1, DATA_WIDTH=16"), projectOverrides_.defines);
+    auto* blackBoxesEdit = addLineField(tr("外部黑盒 IP（--blackbox，逗号或空格分隔）"), "blackBoxesEdit",
+        tr("例如：BUFG, MMCM_ADV, FIFO_IP"), projectOverrides_.blackBoxes);
+    auto* disabledRulesEdit = addLineField(tr("禁用规则编号（--disable，逗号或空格分隔）"), "disabledRulesEdit",
+        tr("例如：A-1-1, A-1-8"), projectOverrides_.disabledRules);
+    auto* constraintsEdit = addLineField(tr("时序约束文件（.xdc/.sdc/.ucf，逗号或分号分隔）"), "constraintsEdit",
+        tr("例如：constraints/top.xdc; timing.sdc"), projectOverrides_.constraintFiles);
+    auto* waiversEdit = addLineField(tr("结构化豁免清单（.fpga-waivers.json）"), "waiversEdit",
+        tr("留空则自动读取工程目录 .fpga-waivers.json"), projectOverrides_.waiversPath);
+
+    auto* policyRow = new QHBoxLayout;
+    policyRow->setSpacing(10);
+    auto* fsmCol = new QVBoxLayout;
+    auto* fsmLabel = new QLabel(tr("FSM 优化目标"));
+    fsmLabel->setObjectName("caption");
+    auto* fsmBox = new QComboBox(dialog);
+    fsmBox->setObjectName("fsmPrioritySelector");
+    fsmBox->addItem(tr("未指定"), static_cast<int>(analysis::FsmOptimizationPriority::Unspecified));
+    fsmBox->addItem(tr("面积优先"), static_cast<int>(analysis::FsmOptimizationPriority::Area));
+    fsmBox->addItem(tr("速度优先"), static_cast<int>(analysis::FsmOptimizationPriority::Speed));
+    fsmBox->setCurrentIndex(std::max(0, fsmBox->findData(static_cast<int>(projectOverrides_.fsmPriority))));
+    fsmBox->setEnabled(!analysisWatcher_.isRunning());
+    fsmCol->addWidget(fsmLabel);
+    fsmCol->addWidget(fsmBox);
+    policyRow->addLayout(fsmCol);
+
+    auto* techCol = new QVBoxLayout;
+    auto* techLabel = new QLabel(tr("FPGA 器件类型"));
+    techLabel->setObjectName("caption");
+    auto* techBox = new QComboBox(dialog);
+    techBox->setObjectName("fpgaTechSelector");
+    techBox->addItem(tr("未指定"), static_cast<int>(analysis::FpgaTechnology::Unspecified));
+    techBox->addItem(tr("SRAM"), static_cast<int>(analysis::FpgaTechnology::Sram));
+    techBox->addItem(tr("非 SRAM"), static_cast<int>(analysis::FpgaTechnology::NonSram));
+    techBox->setCurrentIndex(std::max(0, techBox->findData(static_cast<int>(projectOverrides_.fpgaTechnology))));
+    techBox->setEnabled(!analysisWatcher_.isRunning());
+    techCol->addWidget(techLabel);
+    techCol->addWidget(techBox);
+    policyRow->addLayout(techCol);
+
+    auto* initCol = new QVBoxLayout;
+    auto* initLabel = new QLabel(tr("上电 initial 策略"));
+    initLabel->setObjectName("caption");
+    auto* initBox = new QComboBox(dialog);
+    initBox->setObjectName("initialBlocksSelector");
+    initBox->addItem(tr("未指定"), -1);
+    initBox->addItem(tr("接受"), 1);
+    initBox->addItem(tr("忽略"), 0);
+    const int initVal = !projectOverrides_.acceptInitialBlocks ? -1 : (*projectOverrides_.acceptInitialBlocks ? 1 : 0);
+    initBox->setCurrentIndex(std::max(0, initBox->findData(initVal)));
+    initBox->setEnabled(!analysisWatcher_.isRunning());
+    initCol->addWidget(initLabel);
+    initCol->addWidget(initBox);
+    policyRow->addLayout(initCol);
+    layout->addLayout(policyRow);
+
+    auto* info=new QCheckBox(tr("显示建议及提示级问题"),formContainer);info->setObjectName("showInfoCheckbox");info->setChecked(showInfo_);layout->addWidget(info);
+    auto* mandatoryCheck=new QCheckBox(tr("仅强制要求（R 类）门禁检查 (--mandatory-only)"),formContainer);mandatoryCheck->setObjectName("mandatoryOnlyCheckbox");mandatoryCheck->setChecked(projectOverrides_.mandatoryOnly);mandatoryCheck->setEnabled(!analysisWatcher_.isRunning());layout->addWidget(mandatoryCheck);
+    auto* cacheCheck=new QCheckBox(tr("启用文件级增量分析缓存"),formContainer);cacheCheck->setObjectName("incrementalCacheCheckbox");cacheCheck->setChecked(projectOverrides_.enableIncrementalCache);cacheCheck->setEnabled(!analysisWatcher_.isRunning());layout->addWidget(cacheCheck);
+    layout->addStretch();
+    scrollArea->setWidget(formContainer);
+    outerLayout->addWidget(scrollArea, 1);
+
+    auto* note=new QLabel(tr("源码只在本机处理。无告警不等于已验证合规。"),dialog);note->setObjectName("caption");note->setWordWrap(true);outerLayout->addWidget(note);
+    auto* actions=new QHBoxLayout;
+    auto* exportConfBtn=new QPushButton(tr("导出为 .fpga-lint.conf…"),dialog);
+    exportConfBtn->setObjectName("exportConfigButton");
+    actions->addWidget(exportConfBtn);
+    actions->addStretch();auto* cancel=new QPushButton(tr("取消"),dialog);auto* save=new QPushButton(tr("保存配置"),dialog);save->setDefault(true);save->setProperty("primary",true);save->setObjectName("primary");actions->addWidget(cancel);actions->addWidget(save);outerLayout->addLayout(actions);
+    connect(exportConfBtn,&QPushButton::clicked,dialog,[this,choice,mandatoryCheck,topModuleEdit,includeDirsEdit,definesEdit,blackBoxesEdit,disabledRulesEdit,constraintsEdit,waiversEdit,fsmBox,techBox,initBox]{
+        const auto suggested = projectPath_.isEmpty()
+            ? QStringLiteral(".fpga-lint.conf")
+            : QDir(projectPath_).filePath(QStringLiteral(".fpga-lint.conf"));
+        const auto target = QFileDialog::getSaveFileName(this, tr("导出工程配置文件"), suggested,
+            tr("FPGA Lint 配置 (*.conf);;所有文件 (*)"));
+        if (target.isEmpty()) return;
+        QString out;
+        out += QStringLiteral("# FPGA HDL Static Analyzer v2.1 工程配置\n");
+        out += QStringLiteral("standard %1\n").arg(choice->currentData().toString() == "GJB9765-2020" ? "gjb9765" : "gjb10157");
+        if (!topModuleEdit->text().trimmed().isEmpty())
+            out += QStringLiteral("top-module %1\n").arg(topModuleEdit->text().trimmed());
+        for (const auto& inc : splitListField(includeDirsEdit->text(), false))
+            out += QStringLiteral("include-dir %1\n").arg(inc);
+        for (const auto& def : splitListField(definesEdit->text(), true))
+            out += QStringLiteral("define %1\n").arg(def);
+        for (const auto& bb : splitListField(blackBoxesEdit->text(), true))
+            out += QStringLiteral("blackbox %1\n").arg(bb);
+        for (const auto& dis : splitListField(disabledRulesEdit->text(), true))
+            out += QStringLiteral("disable %1\n").arg(dis);
+        for (const auto& cf : splitListField(constraintsEdit->text(), false))
+            out += QStringLiteral("constraints %1\n").arg(cf);
+        if (!waiversEdit->text().trimmed().isEmpty())
+            out += QStringLiteral("waivers %1\n").arg(waiversEdit->text().trimmed());
+        if (mandatoryCheck->isChecked()) out += QStringLiteral("mandatory-only true\n");
+        const auto fp = static_cast<analysis::FsmOptimizationPriority>(fsmBox->currentData().toInt());
+        if (fp == analysis::FsmOptimizationPriority::Area) out += QStringLiteral("fsm-priority area\n");
+        else if (fp == analysis::FsmOptimizationPriority::Speed) out += QStringLiteral("fsm-priority speed\n");
+        const auto tech = static_cast<analysis::FpgaTechnology>(techBox->currentData().toInt());
+        if (tech == analysis::FpgaTechnology::Sram) out += QStringLiteral("fpga-technology sram\n");
+        else if (tech == analysis::FpgaTechnology::NonSram) out += QStringLiteral("fpga-technology non-sram\n");
+        const int iv = initBox->currentData().toInt();
+        if (iv == 1) out += QStringLiteral("initial-blocks accept\n");
+        else if (iv == 0) out += QStringLiteral("initial-blocks ignore\n");
+        QSaveFile f(target);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            f.write(out.toUtf8());
+            f.commit();
+            statusBar()->showMessage(tr("配置已导出：%1").arg(target), 5000);
+        }
+    });
+    connect(cancel,&QPushButton::clicked,dialog,&QDialog::reject);
+    connect(save,&QPushButton::clicked,dialog,[this,dialog,choice,info,mandatoryCheck,cacheCheck,topModuleEdit,includeDirsEdit,definesEdit,blackBoxesEdit,disabledRulesEdit,constraintsEdit,waiversEdit,fsmBox,techBox,initBox]{
+        GuiProjectOverrides updated;
+        updated.topModule = topModuleEdit->text().trimmed();
+        updated.includeDirs = includeDirsEdit->text().trimmed();
+        updated.defines = definesEdit->text().trimmed();
+        updated.blackBoxes = blackBoxesEdit->text().trimmed();
+        updated.disabledRules = disabledRulesEdit->text().trimmed();
+        updated.constraintFiles = constraintsEdit->text().trimmed();
+        updated.waiversPath = waiversEdit->text().trimmed();
+        updated.mandatoryOnly = mandatoryCheck->isChecked();
+        updated.enableIncrementalCache = cacheCheck->isChecked();
+        updated.fsmPriority = static_cast<analysis::FsmOptimizationPriority>(fsmBox->currentData().toInt());
+        updated.fpgaTechnology = static_cast<analysis::FpgaTechnology>(techBox->currentData().toInt());
+        const int initChoice = initBox->currentData().toInt();
+        if (initChoice == 1) updated.acceptInitialBlocks = true;
+        else if (initChoice == 0) updated.acceptInitialBlocks = false;
+        const bool overridesChanged = !(updated == projectOverrides_);
+        projectOverrides_ = std::move(updated);
+        showInfo_=info->isChecked();
+        filterProblems();
+        const bool standardChanged = standardSelector_->currentIndex() != choice->currentIndex();
+        standardSelector_->setCurrentIndex(choice->currentIndex());
+        dialog->accept();
+        if (overridesChanged && !standardChanged && !projectPath_.isEmpty() && !analysisWatcher_.isRunning()) {
+            runAnalysis();
+        }
+    });
+    dialog->open();
+    applyNativeWindowTheme(dialog, palette().color(QPalette::Window).lightness() < 128);
+}
+
+void MainWindow::filterProblems() {
+    const auto query=problemSearch_?problemSearch_->text().trimmed():QString{};int visible=0;
+    for(int row=0;row<problemsTable_->rowCount();++row) {
+        bool admit=true;const auto* cell=problemsTable_->item(row,0);
+        if(lastResult_&&cell){const auto index=cell->data(ViolationIndexRole).toULongLong();if(index<lastResult_->violations.size()){
+            const auto level=lastResult_->violations[index].severity;
+            if(!showInfo_&&(level==analysis::Severity::Info||level==analysis::Severity::Suggestion))admit=false;
+            if(severityFilter_==1)admit&=level==analysis::Severity::Error||level==analysis::Severity::Critical;
+            if(severityFilter_==2)admit&=level==analysis::Severity::Warning;
+            if(severityFilter_==3)admit&=level==analysis::Severity::Info||level==analysis::Severity::Suggestion;
+        }}
+        if(!query.isEmpty()){bool matches=false;for(int column=0;column<problemsTable_->columnCount();++column)if(const auto* item=problemsTable_->item(row,column))matches|=item->text().contains(query,Qt::CaseInsensitive);admit&=matches;}
+        problemsTable_->setRowHidden(row,!admit);visible+=admit;
+    }
+    if(visibleProblemCount_)visibleProblemCount_->setText(tr("显示 %1 / %2 个问题 · 无告警不等于已验证合规").arg(visible).arg(problemsTable_->rowCount()));
+}
+
+void MainWindow::openProject() {
+    // An explicit non-blocking Qt picker avoids native panel display problems.
+    if (auto* existing = findChild<QFileDialog*>("rtlSourceDialog")) {
+        existing->raise();
+        existing->activateWindow();
+        return;
+    }
+    auto* dialog = new QFileDialog(this, tr("选择 RTL 源码文件（支持多选）"),
+        projectPath_.isEmpty() ? QDir::homePath() : projectPath_);
+    dialog->setObjectName("rtlSourceDialog");
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setOption(QFileDialog::DontUseNativeDialog);
+    // On macOS, path completion can synchronously scan a directory while
+    // registering FSEvents watches. Keep explicit navigation without watches
+    // so a slow/unavailable mount cannot block the GUI event thread there.
+    for (auto* model : dialog->findChildren<QFileSystemModel*>())
+        model->setOption(QFileSystemModel::DontWatchForChanges, true);
+    dialog->setFileMode(QFileDialog::ExistingFiles);
+    dialog->setAcceptMode(QFileDialog::AcceptOpen);
+    dialog->setNameFilters({tr("RTL 源码 (*.v *.vh *.sv *.svh *.vhd *.vhdl)"),
+        tr("Verilog / SystemVerilog (*.v *.vh *.sv *.svh)"), tr("VHDL (*.vhd *.vhdl)")});
+    dialog->setLabelText(QFileDialog::LookIn, tr("位置："));
+    dialog->setLabelText(QFileDialog::FileName, tr("源码文件："));
+    dialog->setLabelText(QFileDialog::FileType, tr("文件类型："));
+    dialog->setLabelText(QFileDialog::Accept, tr("打开源码"));
+    dialog->setLabelText(QFileDialog::Reject, tr("取消"));
+    dialog->resize(860, 560);
+    connect(dialog, &QFileDialog::accepted, this, [this, dialog] {
+        const auto selected = dialog->selectedFiles();
+        if (!selected.isEmpty()) openSourceFiles(selected);
+    });
+    dialog->open();
+    applyNativeWindowTheme(dialog, palette().color(QPalette::Window).lightness() < 128);
+    dialog->raise();
+    dialog->activateWindow();
+}
+
+void MainWindow::openProjectPath(const QString& selected) {
+    if (QFileInfo(selected).isFile()) {
+        openSourceFiles({selected});
+        return;
+    }
+    if (analysisWatcher_.isRunning() || !QFileInfo(selected).isDir()) return;
+    sourcePaths_.clear();
+    projectPath_ = QDir(selected).absolutePath();
+    projectName_->setText(QFileInfo(projectPath_).fileName());
+    projectName_->setToolTip(projectPath_);
+    setWindowTitle(QStringLiteral("FPGA HDL Static Analyzer — %1").arg(QFileInfo(projectPath_).fileName()));
+    analyzeAction_->setEnabled(true);
+    runAnalysis();
+}
+
+void MainWindow::openSourceFiles(const QStringList& paths) {
+    if (analysisWatcher_.isRunning() || paths.isEmpty()) return;
+    QStringList selected;
+    for (const auto& path : paths) {
+        const QFileInfo file(path);
+        const auto suffix = file.suffix().toLower();
+        if (!file.isFile() || !QStringList{"v", "vh", "sv", "svh", "vhd", "vhdl"}.contains(suffix)) {
+            QMessageBox::warning(this, tr("无法打开源码"), tr("请选择有效的 RTL 源码文件：\n%1").arg(path));
+            return;
+        }
+        selected.push_back(file.absoluteFilePath());
+    }
+    selected.removeDuplicates();
+    sourcePaths_ = selected;
+    projectPath_ = QFileInfo(selected.first()).absolutePath();
+    const auto name = selected.size() == 1 ? QFileInfo(selected.first()).fileName()
+        : tr("%1 个 RTL 文件").arg(selected.size());
+    projectName_->setText(name);
+    projectName_->setToolTip(selected.join('\n'));
+    setWindowTitle(QStringLiteral("FPGA HDL Static Analyzer — %1").arg(name));
+    analyzeAction_->setEnabled(true);
+    runAnalysis();
+}
+
+void MainWindow::setAnalysisRunning(bool running) {
+    standardSelector_->setEnabled(!running);
+    if(running)exportDescriptionsAction_->setEnabled(false);else updateCheckedProblems();
+    openProjectAction_->setEnabled(!running);
+    if (importEdaAction_) importEdaAction_->setEnabled(!running);
+    if (ruleTreeAction_) ruleTreeAction_->setEnabled(!running);
+    analyzeAction_->setEnabled(!running && !projectPath_.isEmpty());
+    const bool hasResult = !running && lastResult_.has_value();
+    exportHtmlAction_->setEnabled(hasResult);
+    exportSarifAction_->setEnabled(hasResult);
+    exportStatisticsAction_->setEnabled(hasResult);
+    if (designInsightsAction_) designInsightsAction_->setEnabled(hasResult);
+    if (autoFixAction_) autoFixAction_->setEnabled(hasResult);
+    if (waivedListAction_) waivedListAction_->setEnabled(hasResult);
+    if (compareReportAction_) compareReportAction_->setEnabled(hasResult);
+    if (running) statusBar()->showMessage(tr("正在分析 %1…").arg(projectPath_));
+}
+
+void MainWindow::runAnalysis() {
+    if (projectPath_.isEmpty() || analysisWatcher_.isRunning()) return;
+    lastResult_.reset();
+    loadedSourcePath_.clear();
+    problemsTable_->setRowCount(0);
+    statisticsTable_->setRowCount(0);
+    violationDetails_->clear();
+    sourceEditor_->clear();
+    static_cast<SourceEditor*>(sourceEditor_)->setDiagnostics({});
+    sourceTitle_->setText(tr("源码预览 · 正在分析"));
+    for (int i = 0; i < 8; ++i) {
+        metricValues_[i]->setText(QStringLiteral("—"));
+        metricNotes_[i]->setText(tr("正在分析"));
+    }
+    setAnalysisRunning(true);
+    const auto standardId = standardSelector_->currentData().toString();
+    const auto overrides = projectOverrides_;
+    analysisWatcher_.setFuture(QtConcurrent::run([path = projectPath_, files = sourcePaths_, standardId, overrides] {
+        return analyzeProject(path, files, standardId, overrides);
+    }));
+}
+
+void MainWindow::analysisFinished() {
+    lastResult_ = analysisWatcher_.result();
+    populateResult();
+    setAnalysisRunning(false);
+    if (!lastResult_->errors.empty()) {
+        QStringList shown;
+        const std::size_t limit = std::min<std::size_t>(lastResult_->errors.size(), 10);
+        for (std::size_t i = 0; i < limit; ++i) {
+            shown.push_back(QString::fromStdString(lastResult_->errors[i]));
+        }
+        if (lastResult_->errors.size() > limit) {
+            shown.push_back(tr("… 另有 %1 条错误未展开").arg(lastResult_->errors.size() - limit));
+        }
+        QMessageBox::warning(this, tr("分析完成，但存在错误"), shown.join(QChar('\n')));
+    }
+}
+
+void MainWindow::populateResult() {
+    statisticsTable_->setSortingEnabled(false);
+    statisticsTable_->setRowCount(0);
+    const auto appendStatistics = [&](const QString& label, const QString& language,
+                                     const analysis::LineCounts& lines, const QString& path = {},
+                                     int summaryOrder = std::numeric_limits<int>::max()) {
+        const int row = statisticsTable_->rowCount();
+        statisticsTable_->insertRow(row);
+        auto* name = new StatisticsItem(label, summaryOrder);
+        name->setData(FilePathRole, path);
+        name->setToolTip(path.isEmpty() ? label : path);
+        statisticsTable_->setItem(row, 0, name);
+        statisticsTable_->setItem(row, 1, new StatisticsItem(language, summaryOrder));
+        const std::array counts{lines.total, lines.code, lines.comment, lines.blank};
+        for (int i = 0; i < 4; ++i) {
+            auto* value = new StatisticsItem({}, summaryOrder);
+            value->setData(Qt::DisplayRole, static_cast<qulonglong>(counts[i]));
+            statisticsTable_->setItem(row, i + 2, value);
+        }
+    };
+    const auto& statistics = lastResult_->lineStatistics;
+    {const QSignalBlocker block(sourceTabs_);while(sourceTabs_->count())sourceTabs_->removeTab(0);for(const auto& file:statistics.files){const auto path=displayPath(file.file);const int tab=sourceTabs_->addTab(QFileInfo(path).fileName());sourceTabs_->setTabData(tab,path);sourceTabs_->setTabToolTip(tab,path);}}
+    std::size_t instances = 0, warnings = 0, infos = 0;
+    for (const auto& unit : lastResult_->structure) instances += unit.instances.size();
+    for (const auto& issue : lastResult_->violations) {
+        if (issue.severity == analysis::Severity::Info || issue.severity == analysis::Severity::Suggestion) ++infos;
+        else ++warnings;
+    }
+    const std::array counts{statistics.files.size(), instances, warnings, infos,
+        statistics.total.total, statistics.total.code, statistics.total.comment, statistics.total.blank};
+    for (int i = 0; i < 8; ++i) metricValues_[i]->setText(QLocale().toString(static_cast<qulonglong>(counts[i])));
+    metricNotes_[0]->setText(tr("%1 个设计单元").arg(lastResult_->structure.size()));
+    metricNotes_[1]->setText(tr("设计单元间实例关系"));
+    metricNotes_[2]->setText(tr("需要优先检查"));
+    metricNotes_[3]->setText(tr("编码规范与设计建议"));
+    metricNotes_[4]->setText(tr("%1 个 HDL 文件").arg(statistics.files.size()));
+    for (int i = 5; i < 8; ++i) {
+        const double percent = statistics.total.total ? 100.0 * counts[i] / statistics.total.total : 0.0;
+        metricNotes_[i]->setText(tr("占总行数 %1%").arg(percent, 0, 'f', 1));
+    }
+    sourceTitle_->setText(tr("源码预览"));
+    int summaryOrder = 0;
+    for (const auto& language : statistics.languages) {
+        const auto label = analysis::lineStatisticsLanguageName(language.language);
+        appendStatistics(QString::fromUtf8(label.data(), static_cast<int>(label.size())),
+                         tr("%1 个文件").arg(language.files), language.lines, {}, summaryOrder++);
+    }
+    appendStatistics(tr("全部 HDL"), tr("%1 个文件").arg(statistics.files.size()),
+                     statistics.total, {}, summaryOrder);
+    for (const auto& file : statistics.files) {
+        const auto language = analysis::lineStatisticsLanguageName(file.language);
+        appendStatistics(QDir(projectPath_).relativeFilePath(displayPath(file.file)),
+                         QString::fromUtf8(language.data(), static_cast<int>(language.size())),
+                         file.lines, displayPath(file.file));
+    }
+    statisticsTable_->setSortingEnabled(true);
+    projectTree_->clear();
+    auto* root = new QTreeWidgetItem(projectTree_, {QFileInfo(projectPath_).fileName(), tr("工程"), projectPath_});
+    root->setExpanded(true);
+    for (const auto& unit : lastResult_->structure) {
+        const auto file = displayPath(unit.location.file);
+        auto* item = new QTreeWidgetItem(root, {
+            QString::fromStdString(unit.name),
+            designUnitKindText(unit.kind),
+            tr("%1:%2").arg(file).arg(unit.location.line)});
+        item->setData(0, FilePathRole, file);
+        item->setData(0, LineRole, static_cast<qulonglong>(unit.location.line));
+        if (unit.topLevel) {
+            auto font = item->font(0);
+            font.setBold(true);
+            item->setFont(0, font);
+            item->setToolTip(0, tr("顶层设计单元"));
+        }
+        for (const auto& parameter : unit.parameters) {
+            const auto parameterFile = displayPath(parameter.location.file);
+            auto* child = new QTreeWidgetItem(item, {
+                tr("参数：%1").arg(QString::fromStdString(parameter.name)),
+                parameter.hasDefault ? tr("有默认值") : tr("必需参数"),
+                tr("%1:%2").arg(parameterFile).arg(parameter.location.line)});
+            child->setData(0, FilePathRole, parameterFile);
+            child->setData(0, LineRole, static_cast<qulonglong>(parameter.location.line));
+        }
+        for (const auto& port : unit.ports) {
+            const auto portFile = displayPath(port.location.file);
+            auto portDetails = portDirectionText(port.direction);
+            if (port.hasDefault) portDetails += tr("；有默认值");
+            auto* child = new QTreeWidgetItem(item, {
+                tr("端口：%1").arg(QString::fromStdString(port.name)),
+                portDetails,
+                tr("%1:%2").arg(portFile).arg(port.location.line)});
+            child->setData(0, FilePathRole, portFile);
+            child->setData(0, LineRole, static_cast<qulonglong>(port.location.line));
+        }
+        for (const auto& clock : unit.clocks) {
+            const auto clockFile = displayPath(clock.location.file);
+            auto* child = new QTreeWidgetItem(item, {
+                tr("时钟：%1").arg(QString::fromStdString(clock.signal)),
+                clock.risingEdge ? tr("上升沿") : tr("下降沿"),
+                tr("%1:%2").arg(clockFile).arg(clock.location.line)});
+            child->setData(0, FilePathRole, clockFile);
+            child->setData(0, LineRole, static_cast<qulonglong>(clock.location.line));
+        }
+        for (const auto& reset : unit.resets) {
+            const auto resetFile = displayPath(reset.location.file);
+            auto* child = new QTreeWidgetItem(item, {
+                tr("复位：%1").arg(QString::fromStdString(reset.signal)),
+                tr("%1, %2").arg(
+                    reset.synchronousObserved && reset.asynchronousObserved ? tr("同步/异步混用") :
+                        reset.asynchronous ? tr("异步") : tr("同步"),
+                    reset.activeHighObserved && reset.activeLowObserved ? tr("有效极性混用") :
+                        reset.activeHigh ? tr("高有效") : tr("低有效")),
+                tr("%1:%2").arg(resetFile).arg(reset.location.line)});
+            child->setData(0, FilePathRole, resetFile);
+            child->setData(0, LineRole, static_cast<qulonglong>(reset.location.line));
+        }
+        for (const auto& process : unit.sequentialProcesses) {
+            const auto processFile = displayPath(process.location.file);
+            auto* child = new QTreeWidgetItem(item, {
+                tr("时序过程：%1").arg(QString::fromStdString(process.clock)),
+                tr("%1；读取 %2，写入 %3，复位 %4，时钟事件 %5")
+                    .arg(process.risingEdge ? tr("上升沿") : tr("下降沿"))
+                    .arg(static_cast<qulonglong>(process.reads.size()))
+                    .arg(static_cast<qulonglong>(process.writes.size()))
+                    .arg(static_cast<qulonglong>(process.resets.size()))
+                    .arg(static_cast<qulonglong>(process.clockEvents.size())),
+                tr("%1:%2").arg(processFile).arg(process.location.line)});
+            child->setData(0, FilePathRole, processFile);
+            child->setData(0, LineRole, static_cast<qulonglong>(process.location.line));
+        }
+        for (const auto& synchronizer : unit.cdcSynchronizers) {
+            const auto synchronizerFile = displayPath(synchronizer.location.file);
+            auto* child = new QTreeWidgetItem(item, {
+                tr("CDC 同步器：%1").arg(
+                    QString::fromStdString(synchronizer.sourceSignal)),
+                tr("%1 → %2; %3 %4")
+                    .arg(QString::fromStdString(synchronizer.firstStage),
+                         QString::fromStdString(synchronizer.secondStage),
+                         QString::fromStdString(synchronizer.destinationClock),
+                         synchronizer.risingEdge ? tr("上升沿") : tr("下降沿")),
+                tr("%1:%2").arg(synchronizerFile).arg(synchronizer.location.line)});
+            child->setData(0, FilePathRole, synchronizerFile);
+            child->setData(0, LineRole,
+                           static_cast<qulonglong>(synchronizer.location.line));
+        }
+        for (const auto& instance : unit.instances) {
+            const auto instanceFile = displayPath(instance.location.file);
+            const auto state = instance.external ? tr("外部单元") :
+                               instance.resolved ? tr("已解析") : tr("未解析");
+            const auto style = instance.hasNamedConnections && instance.hasPositionalConnections ?
+                                   tr("混合") : instance.hasNamedConnections ? tr("命名连接") :
+                                   instance.hasPositionalConnections ? tr("位置连接") : tr("无连接");
+            auto connectionDetails = instance.hasWildcardConnection ?
+                tr("%1；通配连接").arg(style) : style;
+            if (instance.invalidPortAssociationOrder) connectionDetails += tr("；顺序无效");
+            auto parameterStyle =
+                instance.hasNamedParameterOverrides && instance.hasPositionalParameterOverrides ?
+                    tr("混合") : instance.hasNamedParameterOverrides ? tr("命名覆盖") :
+                    instance.hasPositionalParameterOverrides ? tr("位置覆盖") : tr("无覆盖");
+            if (instance.invalidParameterAssociationOrder) parameterStyle += tr("；顺序无效");
+            auto* child = new QTreeWidgetItem(item, {
+                tr("%1 → %2").arg(QString::fromStdString(instance.name),
+                                  QString::fromStdString(instance.target)),
+                tr("%1；参数覆盖 %2（%3）；端口连接 %4（%5）")
+                    .arg(state)
+                    .arg(static_cast<qulonglong>(instance.parameterOverrideCount))
+                    .arg(parameterStyle)
+                    .arg(static_cast<qulonglong>(instance.portConnectionCount))
+                    .arg(connectionDetails),
+                tr("%1:%2").arg(instanceFile).arg(instance.location.line)});
+            child->setData(0, FilePathRole, instanceFile);
+            child->setData(0, LineRole, static_cast<qulonglong>(instance.location.line));
+        }
+    }
+
+    const QSignalBlocker problemSignals(problemsTable_);
+    problemsTable_->setSortingEnabled(false);
+    problemsTable_->setRowCount(static_cast<int>(lastResult_->violations.size()));
+    std::size_t criticalCount = 0;
+    std::size_t errorCount = 0;
+    std::size_t warningCount = 0;
+    std::size_t infoCount = 0;
+    for (std::size_t index = 0; index < lastResult_->violations.size(); ++index) {
+        const auto& violation = lastResult_->violations[index];
+        switch (violation.severity) {
+        case analysis::Severity::Critical: ++criticalCount; break;
+        case analysis::Severity::Error: ++errorCount; break;
+        case analysis::Severity::Warning: ++warningCount; break;
+        case analysis::Severity::Suggestion:
+        case analysis::Severity::Info: ++infoCount; break;
+        }
+        const int row = static_cast<int>(index);
+        auto* severity = new SeverityItem(severityText(violation.severity),violation.severity);
+        severity->setFlags(Qt::ItemIsEnabled|Qt::ItemIsSelectable|Qt::ItemIsUserCheckable);
+        severity->setCheckState(Qt::Unchecked);
+        severity->setForeground(QBrush(severityColor(violation.severity)));
+        severity->setData(ViolationIndexRole, static_cast<qulonglong>(index));
+        problemsTable_->setItem(row, 0, severity);
+        problemsTable_->setItem(row, 1, new QTableWidgetItem(QString::fromStdString(
+            analysis::standardRuleDisplayId(violation.ruleId))));
+        problemsTable_->setItem(row, 2, new QTableWidgetItem(chineseRuleSummary(violation.ruleId)));
+        QString context;
+        if (violation.module) context = QString::fromStdString(*violation.module);
+        if (violation.signal) {
+            if (!context.isEmpty()) context += " / ";
+            context += QString::fromStdString(*violation.signal);
+        }
+        problemsTable_->setItem(row, 3, new QTableWidgetItem(context));
+        const auto path = displayPath(violation.file);
+        problemsTable_->setItem(row, 4, new QTableWidgetItem(QDir(projectPath_).relativeFilePath(path)));
+        auto* line = new QTableWidgetItem;
+        line->setData(Qt::DisplayRole, static_cast<qulonglong>(violation.line));
+        problemsTable_->setItem(row, 5, line);
+        for (int column = 0; column < 6; ++column) {
+            auto* cell = problemsTable_->item(row, column);
+            cell->setToolTip(column == 4 ? path : cell->text());
+        }
+    }
+    problemsTable_->setSortingEnabled(true);
+    problemsTable_->sortItems(0,Qt::AscendingOrder);
+    updateCheckedProblems();
+    const bool verilogProfile=lastResult_->standardId=="GJB10157-2021";
+    filterButtons_[2]->setVisible(!verilogProfile);
+    if(verilogProfile&&severityFilter_==2){severityFilter_=0;filterButtons_[0]->setChecked(true);}
+    const std::array labels{tr("全部"),tr("错误"),tr("警告"),verilogProfile?tr("建议"):tr("建议 / 提示")};
+    const std::array totals{lastResult_->violations.size(),criticalCount+errorCount,warningCount,infoCount};
+    for(int i=0;i<4;++i)filterButtons_[i]->setText(tr("%1 %2").arg(labels[i]).arg(totals[i]));
+    filterProblems();applyAppearance(appearanceMode_);
+    if(sourceTabs_->count()>0&&pages_->currentIndex()==0)loadSourceLocation(sourceTabs_->tabData(0).toString(),1);
+    QString standardStatus;
+    if (!lastResult_->standardId.empty()) {
+        std::size_t passed = 0, violated = 0, project = 0, manual = 0;
+        for (const auto& assessment : lastResult_->standardAssessments) {
+            switch (assessment.state) {
+            case analysis::StandardRuleState::Passed: ++passed; break;
+            case analysis::StandardRuleState::Violated: ++violated; break;
+            case analysis::StandardRuleState::ProjectContextRequired: ++project; break;
+            case analysis::StandardRuleState::ManualReviewRequired: ++manual; break;
+            }
+        }
+        standardStatus = tr("；规则评估 %1 条（未检出 %2、违反 %3、工程复核 %4、人工复核 %5；未检出不代表合规）")
+            .arg(lastResult_->standardAssessments.size()).arg(passed).arg(violated)
+            .arg(project).arg(manual);
+    }
+    statusBar()->showMessage(tr("已分析 %1 个文件 — %2 个设计单元，%3 个问题（严重：%4 错误：%5 警告：%6 提示：%7），已豁免 %8，基线命中 %9%10")
+        .arg(lastResult_->filesAnalyzed).arg(lastResult_->designUnits)
+        .arg(lastResult_->violations.size()).arg(criticalCount).arg(errorCount)
+        .arg(warningCount).arg(infoCount)
+        .arg(lastResult_->suppressedViolations + lastResult_->waivedViolations.size())
+        .arg(lastResult_->baselinedViolations).arg(standardStatus));
+}
+
+void MainWindow::showRuleTreeDialog() {
+    if (analysisWatcher_.isRunning()) return;
+    const auto stdId = standardSelector_->currentData().toString();
+    const auto currentDisabled = splitListField(projectOverrides_.disabledRules, true);
+    RuleTreeDialog dialog(stdId, currentDisabled, projectOverrides_.mandatoryOnly, this);
+    if (dialog.exec() != QDialog::Accepted) return;
+    projectOverrides_.disabledRules = dialog.disabledRules().join(QStringLiteral(", "));
+    projectOverrides_.mandatoryOnly = dialog.mandatoryOnly();
+    if (!projectPath_.isEmpty()) runAnalysis();
+}
+
+void MainWindow::showDesignInsights() {
+    if (!lastResult_) return;
+    if (auto* existing = findChild<QDialog*>("designInsightsDialog")) {
+        existing->raise();
+        existing->activateWindow();
+        return;
+    }
+    const bool dark = palette().color(QPalette::Window).lightness() < 128;
+    auto* dialog = new DesignInsightsDialog(*lastResult_, dark,
+        [this](const QString& file, int line) {
+            if (!file.isEmpty()) loadSourceLocation(file, line);
+        }, this);
+    dialog->show();
+    applyNativeWindowTheme(dialog, palette().color(QPalette::Window).lightness() < 128);
+}
+
+void MainWindow::showAutoFixDialog() {
+    if (!lastResult_ || analysisWatcher_.isRunning()) return;
+    auto plan = analysis::buildAutoFixPlan(*lastResult_);
+    const bool dark = palette().color(QPalette::Window).lightness() < 128;
+    AutoFixDialog dialog(std::move(plan), dark, this);
+    if (dialog.exec() == QDialog::Accepted && dialog.applied()) {
+        loadedSourcePath_.clear();
+        statusBar()->showMessage(tr("已应用安全自动修复，正在重新分析…"), 4000);
+        runAnalysis();
+    }
+}
+
+void MainWindow::importEdaProject() {
+    if (analysisWatcher_.isRunning()) return;
+    auto* dialog = new QFileDialog(this, tr("导入 EDA 工程 (.xpr / .qsf / .prj)"),
+        projectPath_.isEmpty() ? QDir::homePath() : projectPath_);
+    dialog->setObjectName("edaProjectDialog");
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setOption(QFileDialog::DontUseNativeDialog);
+    for (auto* model : dialog->findChildren<QFileSystemModel*>()) {
+        model->setOption(QFileSystemModel::DontWatchForChanges, true);
+    }
+    dialog->setFileMode(QFileDialog::ExistingFile);
+    dialog->setNameFilters({tr("EDA 工程 (*.xpr *.qsf *.prj)"),
+                            tr("Vivado 工程 (*.xpr)"),
+                            tr("Quartus 工程 (*.qsf)"),
+                            tr("Libero / Synplify 工程 (*.prj)")});
+    connect(dialog, &QFileDialog::accepted, this, [this, dialog] {
+        const auto files = dialog->selectedFiles();
+        if (files.isEmpty()) return;
+        const auto imported = project::importEdaProject(filesystemPath(files.first()));
+        if (!imported.errors.empty()) {
+            QStringList errs;
+            for (const auto& e : imported.errors) errs.push_back(QString::fromStdString(e));
+            QMessageBox::warning(this, tr("导入 EDA 工程失败"), errs.join('\n'));
+            return;
+        }
+        QStringList hdlList;
+        bool allVhdl = !imported.hdlFiles.empty();
+        for (const auto& f : imported.hdlFiles) {
+            if (analysis::Analyzer::languageFromPath(f) != core::HdlLanguage::Vhdl) allVhdl = false;
+            hdlList.push_back(displayPath(f));
+        }
+        QStringList cList, incList, defList;
+        for (const auto& c : imported.constraintFiles) cList.push_back(displayPath(c));
+        for (const auto& inc : imported.includeDirectories) incList.push_back(displayPath(inc));
+        for (const auto& d : imported.defines) defList.push_back(QString::fromStdString(d));
+        projectOverrides_.constraintFiles = cList.join(QStringLiteral("; "));
+        projectOverrides_.includeDirs = incList.join(QStringLiteral("; "));
+        projectOverrides_.defines = defList.join(QStringLiteral(", "));
+        if (imported.topModule) projectOverrides_.topModule = QString::fromStdString(*imported.topModule);
+        if (imported.inferredTechnology != analysis::FpgaTechnology::Unspecified) {
+            projectOverrides_.fpgaTechnology = imported.inferredTechnology;
+        }
+        if (allVhdl) {
+            const QSignalBlocker block(standardSelector_);
+            standardSelector_->setCurrentIndex(1);
+        }
+        if (!hdlList.isEmpty()) {
+            openSourceFiles(hdlList);
+        } else {
+            QMessageBox::information(this, tr("导入完成"),
+                tr("已导入工程配置（%1 个约束文件），但未解析到 HDL 源文件。").arg(cList.size()));
+        }
+    });
+    dialog->open();
+    applyNativeWindowTheme(dialog, palette().color(QPalette::Window).lightness() < 128);
+}
+
+void MainWindow::showProblemContextMenu(const QPoint& pos) {
+    if (!lastResult_) return;
+    const auto idx = problemsTable_->indexAt(pos);
+    if (!idx.isValid()) return;
+    const int row = idx.row();
+    QMenu menu(this);
+    auto* jumpAct = menu.addAction(tr("跳转到源码位置"));
+    auto* copyAct = menu.addAction(tr("复制问题详情到剪贴板"));
+    auto* waiveAct = menu.addAction(tr("添加结构化豁免（记录理由与审批人）…"));
+    auto* chosen = menu.exec(problemsTable_->viewport()->mapToGlobal(pos));
+    if (chosen == jumpAct) showViolation(row);
+    else if (chosen == copyAct) {
+        if (const auto* cell = problemsTable_->item(row, 0)) {
+            const auto vIdx = cell->data(ViolationIndexRole).toULongLong();
+            if (vIdx < lastResult_->violations.size()) {
+                const auto& v = lastResult_->violations[vIdx];
+                const auto text = tr("[%1] %2:%3 — %4\n修改建议：%5")
+                    .arg(QString::fromStdString(analysis::standardRuleDisplayId(v.ruleId)),
+                         displayPath(v.file)).arg(v.line)
+                    .arg(QString::fromStdString(v.message),
+                         QString::fromStdString(v.recommendation));
+                if (auto* cb = QGuiApplication::clipboard()) cb->setText(text);
+                statusBar()->showMessage(tr("已复制问题详情到剪贴板"), 3000);
+            }
+        }
+    }
+    else if (chosen == waiveAct) addStructuredWaiverForRow(row);
+}
+
+void MainWindow::addStructuredWaiverForRow(int row) {
+    if (!lastResult_ || row < 0 || row >= problemsTable_->rowCount()) return;
+    const auto* item = problemsTable_->item(row, 0);
+    if (!item) return;
+    const auto vIdx = item->data(ViolationIndexRole).toULongLong();
+    if (vIdx >= lastResult_->violations.size()) return;
+    const auto& violation = lastResult_->violations[vIdx];
+
+    WaiverDialog dialog(violation, this);
+    if (dialog.exec() != QDialog::Accepted) return;
+    const auto created = dialog.waiver();
+    if (!created) return;
+
+    const auto root = filesystemPath(projectPath_);
+    const auto waiverFile = projectOverrides_.waiversPath.trimmed().isEmpty()
+        ? (root / ".fpga-waivers.json")
+        : filesystemPath(projectOverrides_.waiversPath.trimmed());
+    std::vector<analysis::StructuredWaiver> allWaivers;
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(waiverFile, ec)) {
+        auto existing = analysis::loadWaiverFile(waiverFile);
+        allWaivers = std::move(existing.waivers);
+    }
+    allWaivers.push_back(*created);
+    std::string saveErr;
+    if (!analysis::saveWaiverFile(waiverFile, allWaivers, &saveErr)) {
+        QMessageBox::critical(this, tr("保存豁免失败"), QString::fromStdString(saveErr));
+        return;
+    }
+    projectOverrides_.waiversPath = displayPath(waiverFile);
+    statusBar()->showMessage(tr("已写入豁免记录至 %1，正在重新分析…").arg(displayPath(waiverFile)), 4000);
+    runAnalysis();
+}
+
+void MainWindow::showWaivedListDialog() {
+    if (!lastResult_) return;
+    auto* dialog = new QDialog(this);
+    dialog->setObjectName("waivedListDialog");
+    dialog->setWindowTitle(tr("结构化豁免项及审批理由清单 (%1)").arg(lastResult_->waivedViolations.size()));
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->resize(820, 440);
+    auto* layout = new QVBoxLayout(dialog);
+    auto* table = new QTableWidget(static_cast<int>(lastResult_->waivedViolations.size()), 6, dialog);
+    table->setHorizontalHeaderLabels({tr("规则"), tr("位置"), tr("原问题描述"),
+                                      tr("豁免理由"), tr("申请人 / 审批人"), tr("日期")});
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->verticalHeader()->hide();
+    for (int i = 0; i < static_cast<int>(lastResult_->waivedViolations.size()); ++i) {
+        const auto& w = lastResult_->waivedViolations[static_cast<std::size_t>(i)];
+        table->setItem(i, 0, new QTableWidgetItem(QString::fromStdString(
+            analysis::standardRuleDisplayId(w.violation.ruleId))));
+        table->setItem(i, 1, new QTableWidgetItem(tr("%1:%2")
+            .arg(displayPath(w.violation.file.filename())).arg(w.violation.line)));
+        table->setItem(i, 2, new QTableWidgetItem(QString::fromStdString(w.violation.message)));
+        table->setItem(i, 3, new QTableWidgetItem(QString::fromStdString(w.waiver.reason)));
+        table->setItem(i, 4, new QTableWidgetItem(tr("%1 / %2")
+            .arg(QString::fromStdString(w.waiver.author), QString::fromStdString(w.waiver.approver))));
+        table->setItem(i, 5, new QTableWidgetItem(QString::fromStdString(w.waiver.createdAt)));
+    }
+    table->horizontalHeader()->setStretchLastSection(true);
+    table->resizeColumnsToContents();
+    layout->addWidget(table, 1);
+    auto* closeBtn = new QPushButton(tr("关闭"), dialog);
+    connect(closeBtn, &QPushButton::clicked, dialog, &QDialog::accept);
+    layout->addWidget(closeBtn, 0, Qt::AlignRight);
+    dialog->show();
+    applyNativeWindowTheme(dialog, palette().color(QPalette::Window).lightness() < 128);
+}
+
+void MainWindow::showCompareReportDialog() {
+    if (!lastResult_) return;
+    const auto path = QFileDialog::getOpenFileName(this, tr("选择历史 JSON 分析报告"),
+        projectPath_.isEmpty() ? QDir::homePath() : projectPath_,
+        tr("JSON 分析报告 (*.json);;所有文件 (*)"));
+    if (path.isEmpty()) return;
+    const auto prev = analysis::loadPreviousJsonReport(filesystemPath(path));
+    if (!prev.errors.empty()) {
+        QStringList errs;
+        for (const auto& e : prev.errors) errs.push_back(QString::fromStdString(e));
+        QMessageBox::warning(this, tr("无法读取历史报告"), errs.join('\n'));
+        return;
+    }
+    const auto cmp = analysis::compareWithPreviousReport(
+        *lastResult_, prev.violations, filesystemPath(path));
+    auto* dlg = new ReportCompareDialog(cmp,
+        [this](const QString& file, int line) {
+            if (!file.isEmpty()) loadSourceLocation(file, line);
+        }, this);
+    dlg->show();
+}
+
+void MainWindow::showViolation(int row) {
+    if (!lastResult_ || row < 0) return;
+    const auto* item = problemsTable_->item(row, 0);
+    if (!item) return;
+    const auto index = item->data(ViolationIndexRole).toULongLong();
+    if (index >= lastResult_->violations.size()) return;
+    const auto& violation = lastResult_->violations[index];
+    const auto recommendation = violation.recommendation.empty()
+        ? tr("请根据规则要求检查并修正相关 HDL 代码；如果该结构属于明确的设计意图，可在评审后添加局部规则豁免。")
+        : QString::fromStdString(violation.recommendation);
+    QString contextLine;
+    if (violation.module || violation.signal) {
+        QStringList parts;
+        if (violation.module) parts.push_back(tr("设计单元：%1").arg(QString::fromStdString(*violation.module)));
+        if (violation.signal) parts.push_back(tr("信号：%1").arg(QString::fromStdString(*violation.signal)));
+        contextLine = QStringLiteral("\n\n上下文\n") + parts.join(QStringLiteral(" · "));
+    }
+    violationDetails_->setPlainText(
+        tr("%1［%2］\n\n%8\n\n分析依据\n%3\n\n修改建议\n%4%9\n\n位置\n%5:%6:%7")
+            .arg(QString::fromStdString(analysis::standardRuleDisplayId(violation.ruleId)))
+            .arg(severityText(violation.severity))
+            .arg(chineseRuleSummary(violation.ruleId))
+            .arg(recommendation)
+            .arg(displayPath(violation.file))
+            .arg(violation.line).arg(violation.column)
+            .arg(QString::fromStdString(violation.message))
+            .arg(contextLine));
+    if(!violation.file.empty())loadSourceLocation(displayPath(violation.file), static_cast<int>(violation.line));
+}
+
+void MainWindow::openTreeLocation(QTreeWidgetItem* item) {
+    if (!item) return;
+    const auto path = item->data(0, FilePathRole).toString();
+    if (!path.isEmpty()) loadSourceLocation(path, item->data(0, LineRole).toInt());
+}
+
+void MainWindow::loadSourceLocation(const QString& path, int line) {
+    if (loadedSourcePath_ != path) {
+        std::optional<std::string> decoded;
+        if (lastResult_) {
+            const auto target = filesystemPath(path).lexically_normal();
+            for (const auto& snapshot : lastResult_->sourceSnapshots) {
+                if (snapshot.path().lexically_normal() == target) {
+                    decoded = report::decodeSourceToUtf8(snapshot.content());
+                    break;
+                }
+            }
+        }
+        if (!decoded) {
+            QFile file(path);
+            if (!file.open(QIODevice::ReadOnly)) {
+                statusBar()->showMessage(tr("无法打开源文件：%1").arg(path), 5000);
+                return;
+            }
+            const auto bytes = file.readAll();
+            decoded = report::decodeSourceToUtf8(
+                std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())));
+        }
+        sourceEditor_->setPlainText(QString::fromUtf8(decoded->data(), static_cast<int>(decoded->size())));
+        loadedSourcePath_ = path;
+    }
+    // Refresh inline diagnostic markers (gutter dots + subtle row tints) for the active file
+    {
+        QMap<int, int> fileDiagnostics;
+        if (lastResult_) {
+            const auto target = filesystemPath(path).lexically_normal();
+            for (const auto& v : lastResult_->violations) {
+                if (v.line == 0 || v.file.lexically_normal() != target) continue;
+                const int rank = (v.severity == analysis::Severity::Critical || v.severity == analysis::Severity::Error) ? 1
+                               : (v.severity == analysis::Severity::Warning) ? 2 : 3;
+                const int lineNo = static_cast<int>(v.line);
+                if (!fileDiagnostics.contains(lineNo) || rank < fileDiagnostics[lineNo]) {
+                    fileDiagnostics[lineNo] = rank;
+                }
+            }
+        }
+        static_cast<SourceEditor*>(sourceEditor_)->setDiagnostics(fileDiagnostics);
+    }
+    {const QSignalBlocker block(sourceTabs_);for(int tab=0;tab<sourceTabs_->count();++tab)if(sourceTabs_->tabData(tab).toString()==path){sourceTabs_->setCurrentIndex(tab);break;}}
+    pages_->setCurrentIndex(0);
+    sourceTitle_->setText(line > 0
+        ? tr("%1 · 第 %2 行").arg(QFileInfo(path).fileName()).arg(line)
+        : tr("%1 · 行号待确认").arg(QFileInfo(path).fileName()));
+    sourceTitle_->setToolTip(path);
+    if (line <= 0) return;
+    const auto block = sourceEditor_->document()->findBlockByLineNumber(std::max(0, line - 1));
+    if (block.isValid()) {
+        QTextCursor cursor(block);
+        sourceEditor_->setTextCursor(cursor);
+        sourceEditor_->centerCursor();
+        sourceEditor_->setFocus();
+    }
+}
+
+void MainWindow::updateCheckedProblems() {
+    std::size_t count=0;
+    for(int row=0;row<problemsTable_->rowCount();++row)if(const auto* item=problemsTable_->item(row,0);item&&item->checkState()==Qt::Checked)++count;
+    const bool enabled=count>0&&!analysisWatcher_.isRunning();
+    if(exportDescriptionsAction_)exportDescriptionsAction_->setEnabled(enabled);
+    if(auto* button=findChild<QPushButton*>("exportCheckedProblems")){button->setEnabled(enabled);button->setText(tr("导出勾选 (%1)").arg(count));button->setMinimumWidth(std::max(124,button->sizeHint().width()));}
+}
+
+void MainWindow::exportReport(const QString& format) {
+    if (!lastResult_) return;
+    const auto extension = format == "docx" ? "docx" : format == "html" ? "html" : format == "csv" ? "csv" : "sarif";
+    const auto filter = format == "docx" ? tr("Word 问题描述 (*.docx)") : format == "html" ? tr("HTML 报告 (*.html)") :
+                        format == "csv" ? tr("行数统计 CSV (*.csv)") : tr("SARIF 报告 (*.sarif)");
+    const auto suggested = QDir(projectPath_).filePath(QString("fpga-lint-report.") + extension);
+    std::ostringstream content;
+    if (format == "docx") {
+        std::vector<std::size_t> selected;
+        for(int row=0;row<problemsTable_->rowCount();++row)if(const auto* item=problemsTable_->item(row,0);item&&item->checkState()==Qt::Checked)selected.push_back(item->data(ViolationIndexRole).toULongLong());
+        try{report::writeProblemDescriptions(*lastResult_,selected,content);}catch(const std::exception& error){QMessageBox::warning(this,tr("无法导出"),QString::fromUtf8(error.what()));return;}
+    }
+    else if (format == "html") report::writeHtml(*lastResult_, content);
+    else if (format == "csv") report::writeLineStatisticsCsv(*lastResult_, content);
+    else report::writeSarif(*lastResult_, content);
+    const auto output=content.str();const QByteArray bytes(output.data(),static_cast<int>(output.size()));
+    auto* dialog=new QFileDialog(this,tr("导出分析报告"));dialog->setObjectName("reportExportDialog");dialog->setAttribute(Qt::WA_DeleteOnClose);dialog->setOption(QFileDialog::DontUseNativeDialog,true);dialog->setAcceptMode(QFileDialog::AcceptSave);dialog->setFileMode(QFileDialog::AnyFile);dialog->setNameFilter(filter);dialog->setDefaultSuffix(extension);dialog->selectFile(suggested);
+    connect(dialog,&QFileDialog::accepted,this,[this,dialog,bytes]{const auto targets=dialog->selectedFiles();if(targets.isEmpty())return;const auto target=targets.front();QSaveFile file(target);if(!file.open(QIODevice::WriteOnly)||file.write(bytes)!=bytes.size()||!file.commit()){QMessageBox::critical(this,tr("导出失败"),tr("无法写入报告：%1").arg(target));return;}statusBar()->showMessage(tr("报告已导出：%1").arg(target),5000);});
+    dialog->open();
+    applyNativeWindowTheme(dialog, palette().color(QPalette::Window).lightness() < 128);
+}
+
+} // namespace fpga::gui

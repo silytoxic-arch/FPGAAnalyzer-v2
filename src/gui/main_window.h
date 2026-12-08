@@ -1,0 +1,112 @@
+#pragma once
+
+#include "analysis/analyzer.h"
+
+#include <QFutureWatcher>
+#include <QMainWindow>
+#include <QString>
+#include <QStringList>
+
+#include <optional>
+#include <array>
+
+class QAction;
+class QPlainTextEdit;
+class QTableWidget;
+class QTreeWidget;
+class QTreeWidgetItem;
+class QLabel;
+class QStackedWidget;
+class QPushButton;
+class QComboBox;
+class QLineEdit;
+class QTabBar;
+
+namespace fpga::gui {
+
+struct GuiProjectOverrides {
+    QString topModule;
+    QString includeDirs;
+    QString defines;
+    QString blackBoxes;
+    QString disabledRules;
+    QString constraintFiles;
+    QString waiversPath;
+    bool mandatoryOnly{false};
+    bool enableIncrementalCache{true};
+    analysis::FsmOptimizationPriority fsmPriority{analysis::FsmOptimizationPriority::Unspecified};
+    analysis::FpgaTechnology fpgaTechnology{analysis::FpgaTechnology::Unspecified};
+    std::optional<bool> acceptInitialBlocks;
+
+    bool operator==(const GuiProjectOverrides&) const = default;
+};
+
+class MainWindow final : public QMainWindow {
+public:
+    explicit MainWindow(QWidget* parent = nullptr);
+    ~MainWindow() override;
+    void openProjectPath(const QString& path);
+    void openSourceFiles(const QStringList& paths);
+
+private:
+    void applyAppearance(int mode);
+    void showAnalysisSettings();
+    void showRuleTreeDialog();
+    void showDesignInsights();
+    void showAutoFixDialog();
+    void importEdaProject();
+    void showProblemContextMenu(const QPoint& pos);
+    void addStructuredWaiverForRow(int row);
+    void showWaivedListDialog();
+    void showCompareReportDialog();
+    void filterProblems();
+    void updateCheckedProblems();
+    void openProject();
+    void runAnalysis();
+    void analysisFinished();
+    void populateResult();
+    void showViolation(int row);
+    void openTreeLocation(QTreeWidgetItem* item);
+    void loadSourceLocation(const QString& path, int line);
+    void exportReport(const QString& format);
+    void setAnalysisRunning(bool running);
+
+    int appearanceMode_{0};
+    int severityFilter_{0};
+    bool showInfo_{true};
+    QLineEdit* problemSearch_{};
+    QLabel* visibleProblemCount_{};
+    QTabBar* sourceTabs_{};
+    std::array<QPushButton*,4> filterButtons_{};
+    QString projectPath_;
+    QStringList sourcePaths_;
+    QString loadedSourcePath_;
+    GuiProjectOverrides projectOverrides_;
+    QTreeWidget* projectTree_{nullptr};
+    QPlainTextEdit* sourceEditor_{nullptr};
+    QTableWidget* problemsTable_{nullptr};
+    QTableWidget* statisticsTable_{nullptr};
+    QPlainTextEdit* violationDetails_{nullptr};
+    QStackedWidget* pages_{nullptr};
+    QComboBox* standardSelector_{nullptr};
+    QLabel* projectName_{nullptr};
+    QLabel* sourceTitle_{nullptr};
+    std::array<QLabel*, 8> metricValues_{};
+    std::array<QLabel*, 8> metricNotes_{};
+    QAction* openProjectAction_{nullptr};
+    QAction* importEdaAction_{nullptr};
+    QAction* analyzeAction_{nullptr};
+    QAction* ruleTreeAction_{nullptr};
+    QAction* designInsightsAction_{nullptr};
+    QAction* autoFixAction_{nullptr};
+    QAction* waivedListAction_{nullptr};
+    QAction* compareReportAction_{nullptr};
+    QAction* exportDescriptionsAction_{};
+    QAction* exportHtmlAction_{nullptr};
+    QAction* exportSarifAction_{nullptr};
+    QAction* exportStatisticsAction_{nullptr};
+    QFutureWatcher<analysis::AnalysisResult> analysisWatcher_;
+    std::optional<analysis::AnalysisResult> lastResult_;
+};
+
+} // namespace fpga::gui
