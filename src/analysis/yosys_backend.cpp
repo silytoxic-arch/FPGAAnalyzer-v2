@@ -388,65 +388,99 @@ std::optional<std::filesystem::path> currentExecutableDir() {
 
 std::optional<std::filesystem::path>
 findYosysExecutable(const std::optional<std::filesystem::path>& hint) {
-    if (hint && !hint->empty() && isExecutableFile(*hint)) return *hint;
+    try {
+        if (hint && !hint->empty() && isExecutableFile(*hint)) return *hint;
 
-    // 1. Always prefer the built-in bundled Yosys inside the application package first.
-    if (const auto exeDir = currentExecutableDir()) {
-        const std::vector<std::filesystem::path> bundledCandidates{
+        // 1. Always prefer the built-in bundled Yosys inside the application package first.
+        if (const auto exeDir = currentExecutableDir()) {
+            const std::vector<std::filesystem::path> bundledCandidates{
 #ifdef _WIN32
-            *exeDir / "tools" / "yosys.exe",
-            *exeDir / "yosys.exe",
+                *exeDir / "tools" / "yosys.exe",
+                *exeDir / "yosys.exe",
 #else
-            *exeDir / ".." / "Resources" / "tools" / "yosys",
-            *exeDir / "FPGA HDL Static Analyzer.app" / "Contents" / "Resources" / "tools" / "yosys",
-            *exeDir / "tools" / "yosys",
-            *exeDir / ".." / "share" / "fpga-analyzer" / "tools" / "yosys",
+                *exeDir / ".." / "Resources" / "tools" / "yosys",
+                *exeDir / "FPGA HDL Static Analyzer.app" / "Contents" / "Resources" / "tools" / "yosys",
+                *exeDir / "tools" / "yosys",
+                *exeDir / ".." / "share" / "fpga-analyzer" / "tools" / "yosys",
 #endif
-        };
-        for (const auto& candidate : bundledCandidates) {
-            if (isExecutableFile(candidate)) return candidate.lexically_normal();
-        }
-    }
-
-#ifdef _WIN32
-    const std::array<std::string_view, 4> names{"yosys.exe", "yowasp-yosys.exe", "yosys", "yowasp-yosys"};
-#else
-    const std::array<std::string_view, 2> names{"yosys", "yowasp-yosys"};
-#endif
-    if (const char* pathEnv = std::getenv("PATH")) {
-        std::string_view pathView(pathEnv);
-#ifdef _WIN32
-        const char sep = ';';
-#else
-        const char sep = ':';
-#endif
-        std::size_t start = 0;
-        while (start <= pathView.size()) {
-            const auto end = pathView.find(sep, start);
-            const auto dir = pathView.substr(start, end == std::string_view::npos ? pathView.size() - start : end - start);
-            if (!dir.empty()) {
-                for (const auto name : names) {
-                    const auto candidate = std::filesystem::path(dir) / name;
-                    if (isExecutableFile(candidate)) return candidate;
-                }
+            };
+            for (const auto& candidate : bundledCandidates) {
+                if (isExecutableFile(candidate)) return candidate.lexically_normal();
             }
-            if (end == std::string_view::npos) break;
-            start = end + 1;
         }
-    }
 
-    std::vector<std::filesystem::path> hints{
-        "/opt/homebrew/bin/yosys",
-        "/opt/homebrew/bin/yowasp-yosys",
-        "/usr/local/bin/yosys",
-        "/usr/local/bin/yowasp-yosys"
-    };
-    if (const char* home = std::getenv("HOME")) {
-        hints.push_back(std::filesystem::path(home) / ".local" / "bin" / "yowasp-yosys");
-        hints.push_back(std::filesystem::path(home) / ".local" / "bin" / "yosys");
-    }
-    for (const auto& candidate : hints) {
-        if (isExecutableFile(candidate)) return candidate;
+#ifdef _WIN32
+        auto readWinEnv = [](const wchar_t* varName) -> std::wstring {
+            const DWORD needed = GetEnvironmentVariableW(varName, nullptr, 0);
+            if (needed == 0) return {};
+            std::wstring value(needed, L'\0');
+            const DWORD written = GetEnvironmentVariableW(varName, value.data(), needed);
+            if (written == 0 || written >= needed) return {};
+            value.resize(written);
+            return value;
+        };
+        const std::array<std::wstring_view, 4> names{L"yosys.exe", L"yowasp-yosys.exe", L"yosys", L"yowasp-yosys"};
+        if (const auto pathEnv = readWinEnv(L"PATH"); !pathEnv.empty()) {
+            std::wstring_view pathView(pathEnv);
+            std::size_t start = 0;
+            while (start <= pathView.size()) {
+                const auto end = pathView.find(L';', start);
+                auto dir = pathView.substr(start, end == std::wstring_view::npos ? pathView.size() - start : end - start);
+                while (!dir.empty() && (dir.front() == L' ' || dir.front() == L'"')) dir.remove_prefix(1);
+                while (!dir.empty() && (dir.back() == L' ' || dir.back() == L'"')) dir.remove_suffix(1);
+                if (!dir.empty()) {
+                    for (const auto name : names) {
+                        const auto candidate = std::filesystem::path(dir) / name;
+                        if (isExecutableFile(candidate)) return candidate;
+                    }
+                }
+                if (end == std::wstring_view::npos) break;
+                start = end + 1;
+            }
+        }
+        std::vector<std::filesystem::path> hints;
+        if (const auto profile = readWinEnv(L"USERPROFILE"); !profile.empty()) {
+            hints.push_back(std::filesystem::path(profile) / L".local" / L"bin" / L"yowasp-yosys.exe");
+            hints.push_back(std::filesystem::path(profile) / L".local" / L"bin" / L"yosys.exe");
+        }
+        for (const auto& candidate : hints) {
+            if (isExecutableFile(candidate)) return candidate;
+        }
+#else
+        const std::array<std::string_view, 2> names{"yosys", "yowasp-yosys"};
+        if (const char* pathEnv = std::getenv("PATH")) {
+            std::string_view pathView(pathEnv);
+            std::size_t start = 0;
+            while (start <= pathView.size()) {
+                const auto end = pathView.find(':', start);
+                const auto dir = pathView.substr(start, end == std::string_view::npos ? pathView.size() - start : end - start);
+                if (!dir.empty()) {
+                    for (const auto name : names) {
+                        const auto candidate = std::filesystem::path(dir) / name;
+                        if (isExecutableFile(candidate)) return candidate;
+                    }
+                }
+                if (end == std::string_view::npos) break;
+                start = end + 1;
+            }
+        }
+
+        std::vector<std::filesystem::path> hints{
+            "/opt/homebrew/bin/yosys",
+            "/opt/homebrew/bin/yowasp-yosys",
+            "/usr/local/bin/yosys",
+            "/usr/local/bin/yowasp-yosys"
+        };
+        if (const char* home = std::getenv("HOME")) {
+            hints.push_back(std::filesystem::path(home) / ".local" / "bin" / "yowasp-yosys");
+            hints.push_back(std::filesystem::path(home) / ".local" / "bin" / "yosys");
+        }
+        for (const auto& candidate : hints) {
+            if (isExecutableFile(candidate)) return candidate;
+        }
+#endif
+    } catch (...) {
+        return std::nullopt;
     }
     return std::nullopt;
 }

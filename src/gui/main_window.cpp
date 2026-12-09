@@ -1250,12 +1250,32 @@ void MainWindow::runAnalysis() {
     const auto standardId = standardSelector_->currentData().toString();
     const auto overrides = projectOverrides_;
     analysisWatcher_.setFuture(QtConcurrent::run([path = projectPath_, files = sourcePaths_, standardId, overrides] {
-        return analyzeProject(path, files, standardId, overrides);
+        try {
+            return analyzeProject(path, files, standardId, overrides);
+        } catch (const std::exception& ex) {
+            analysis::AnalysisResult failed;
+            failed.errors.push_back(std::string("分析过程发生异常：") + ex.what());
+            return failed;
+        } catch (...) {
+            analysis::AnalysisResult failed;
+            failed.errors.push_back("分析过程发生未知异常。");
+            return failed;
+        }
     }));
 }
 
 void MainWindow::analysisFinished() {
-    lastResult_ = analysisWatcher_.result();
+    try {
+        lastResult_ = analysisWatcher_.result();
+    } catch (const std::exception& ex) {
+        analysis::AnalysisResult failed;
+        failed.errors.push_back(std::string("读取分析结果失败：") + ex.what());
+        lastResult_ = std::move(failed);
+    } catch (...) {
+        analysis::AnalysisResult failed;
+        failed.errors.push_back("读取分析结果时发生未知异常。");
+        lastResult_ = std::move(failed);
+    }
     populateResult();
     setAnalysisRunning(false);
     if (!lastResult_->errors.empty()) {

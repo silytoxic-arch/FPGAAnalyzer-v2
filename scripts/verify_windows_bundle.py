@@ -22,6 +22,12 @@ REQUIRED_QT_DLLS = [
     "Qt6Svg.dll",
 ]
 
+REQUIRED_MSVC_DLLS = [
+    "msvcp140.dll",
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+]
+
 REQUIRED_PLUGINS = [
     "platforms/qwindows.dll",
 ]
@@ -45,10 +51,16 @@ def main() -> int:
 
     missing = []
     present_files = []
-    for rel in REQUIRED_BINARIES + REQUIRED_QT_DLLS + REQUIRED_PLUGINS + REQUIRED_TRANSLATIONS:
+    for rel in REQUIRED_BINARIES + REQUIRED_QT_DLLS + REQUIRED_MSVC_DLLS + REQUIRED_PLUGINS + REQUIRED_TRANSLATIONS:
         target = root / rel
         if not target.is_file():
-            missing.append(rel)
+            # Case-insensitive fallback on Windows/case-sensitive hosts for MSVC runtime DLLs.
+            lower_rel = rel.lower()
+            matched = any(p.name.lower() == lower_rel for p in root.iterdir() if p.is_file()) if "/" not in rel else False
+            if matched:
+                present_files.append(rel)
+            else:
+                missing.append(rel)
         else:
             present_files.append(rel)
 

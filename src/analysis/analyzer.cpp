@@ -1688,7 +1688,14 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
                 for (;;) {
                     const auto idx = nextIndex.fetch_add(1, std::memory_order_relaxed);
                     if (idx >= sources.size()) break;
-                    runOneFile(idx, perFile[idx]);
+                    try {
+                        runOneFile(idx, perFile[idx]);
+                    } catch (const std::exception& ex) {
+                        perFile[idx].result.errors.push_back(
+                            std::string("分析文件时发生内部异常: ") + ex.what());
+                    } catch (...) {
+                        perFile[idx].result.errors.push_back("分析文件时发生未知内部异常。");
+                    }
                 }
             });
         }

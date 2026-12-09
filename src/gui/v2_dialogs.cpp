@@ -963,7 +963,12 @@ void RuleTreeDialog::importRuleset() {
         QString(), QStringLiteral("规则集文件 (*.toml *.json *.xml *.lprp);;所有文件 (*)"));
     if (path.isEmpty()) return;
     std::string err;
-    const auto loaded = analysis::loadRulesetFile(std::filesystem::path(path.toStdString()), &err);
+#ifdef _WIN32
+    const std::filesystem::path rulesetPath(path.toStdWString());
+#else
+    const std::filesystem::path rulesetPath(path.toUtf8().constData());
+#endif
+    const auto loaded = analysis::loadRulesetFile(rulesetPath, &err);
     if (!loaded) {
         QMessageBox::warning(this, QStringLiteral("导入失败"), qstr(err));
         return;
@@ -1021,7 +1026,12 @@ void RuleTreeDialog::exportRuleset() {
         }
     }
     std::string err;
-    if (!analysis::saveRulesetFile(std::filesystem::path(path.toStdString()), prof, &err)) {
+#ifdef _WIN32
+    const std::filesystem::path rulesetOutPath(path.toStdWString());
+#else
+    const std::filesystem::path rulesetOutPath(path.toUtf8().constData());
+#endif
+    if (!analysis::saveRulesetFile(rulesetOutPath, prof, &err)) {
         QMessageBox::warning(this, QStringLiteral("导出失败"), qstr(err));
         return;
     }

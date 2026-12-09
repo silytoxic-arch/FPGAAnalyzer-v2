@@ -10,7 +10,8 @@ include(GNUInstallDirs)
 
 add_library(fpga_build_options INTERFACE)
 target_compile_definitions(fpga_build_options INTERFACE
-    $<$<PLATFORM_ID:Windows>:NOMINMAX>)
+    $<$<PLATFORM_ID:Windows>:NOMINMAX>
+    $<$<CXX_COMPILER_ID:MSVC>:_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR>)
 target_compile_options(fpga_build_options INTERFACE
     $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /utf-8>
     $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic>)
@@ -191,6 +192,9 @@ if(FPGA_ANALYZER_BUILD_GUI)
         endif()
         install(FILES assets/windows/qt.conf
             DESTINATION "${CMAKE_INSTALL_BINDIR}")
+        set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION "${CMAKE_INSTALL_BINDIR}")
+        set(CMAKE_INSTALL_UCRT_LIBRARIES TRUE)
+        include(InstallRequiredSystemLibraries)
         install(CODE
             "execute_process(COMMAND \"${WINDEPLOYQT_EXECUTABLE}\" --release --no-opengl-sw --dir \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}\" \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/fpga_analyzer.exe\" COMMAND_ERROR_IS_FATAL ANY)")
         if(QT_INSTALL_TRANSLATIONS AND EXISTS "${QT_INSTALL_TRANSLATIONS}/qtbase_zh_CN.qm")
