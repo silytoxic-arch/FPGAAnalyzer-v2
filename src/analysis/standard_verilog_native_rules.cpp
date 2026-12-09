@@ -109,7 +109,20 @@ std::optional<std::size_t> fixedPackedWidth(
         }
         return std::nullopt;
     };
-    const auto endpoint = [&](std::size_t first, std::size_t last) -> std::optional<std::int64_t> {
+    const auto endpoint = [&](auto&& self, std::size_t first, std::size_t last) -> std::optional<std::int64_t> {
+        while (last > first + 1 && tokens[first].text == "(" && tokens[last - 1].text == ")") {
+            int depth = 0;
+            bool wrapsAll = true;
+            for (auto k = first; k < last; ++k) {
+                if (tokens[k].text == "(") ++depth;
+                else if (tokens[k].text == ")") --depth;
+                if (depth == 0 && k + 1 != last) { wrapsAll = false; break; }
+                if (depth < 0) return std::nullopt;
+            }
+            if (!wrapsAll || depth != 0) break;
+            ++first;
+            --last;
+        }
         if (first >= last) return std::nullopt;
         if (last == first + 1) return atom(first);
         // A negative logical bound still has a positive packed width.
@@ -118,13 +131,25 @@ std::optional<std::size_t> fixedPackedWidth(
            tokens[first+1].text.find_first_not_of("0123456789_")==std::string::npos) {
             if(const auto value=fixedDecimalToken(tokens[first+1]))return -static_cast<std::int64_t>(*value);
         }
-        if (last != first + 3 || !parameters) return std::nullopt;
-        const auto left = atom(first);
-        const auto right = atom(first + 2);
+        // Binary +/- on constant/parameter expressions (e.g. [8-1:0] from `define STATE_W 8,
+        // [(8)-1:0], or [LOCAL_W-1:0]) does not require overridable module parameters.
+        int depth = 0;
+        std::optional<std::size_t> opPos;
+        for (auto k = first; k < last; ++k) {
+            if (tokens[k].text == "(") ++depth;
+            else if (tokens[k].text == ")") --depth;
+            else if (depth == 0 && k > first && k + 1 < last &&
+                     (tokens[k].text == "+" || tokens[k].text == "-")) {
+                opPos = k;
+            }
+        }
+        if (!opPos) return std::nullopt;
+        const auto left = self(self, first, *opPos);
+        const auto right = self(self, *opPos + 1, last);
         if (!left || !right) return std::nullopt;
-        if (tokens[first + 1].text == "+" && *left <= 65535 - *right)
+        if (tokens[*opPos].text == "+" && *left <= 65535 - *right)
             return *left + *right;
-        if (tokens[first + 1].text == "-" && *left >= *right)
+        if (tokens[*opPos].text == "-" && *left >= *right)
             return *left - *right;
         return std::nullopt;
     };
@@ -139,8 +164,8 @@ std::optional<std::size_t> fixedPackedWidth(
         auto close = colon + 1;
         while (close < end && tokens[close].text != "]") ++close;
         if (close >= end) return std::nullopt;
-        const auto left = endpoint(i + 1, colon);
-        const auto right = endpoint(colon + 1, close);
+        const auto left = endpoint(endpoint, i + 1, colon);
+        const auto right = endpoint(endpoint, colon + 1, close);
         if (!left || !right) return std::nullopt;
         width = *left > *right ? *left - *right + 1 : *right - *left + 1;
         sawPackedRange = true;
@@ -226,6 +251,22 @@ std::optional<FixedVerilogModuleWidthModel> fixedVerilogModuleWidthModel(
                 parameterDefaults[parameter.name] = *value;
         }
     }
+    // localparam declarations cannot be overridden by module instantiation, so
+    // literal integer localparams are always fixed compile-time widths.
+    for (auto i = begin + 2; i + 3 < end; ++i) {
+        if (tokens[i].text != "localparam") continue;
+        auto finish = i + 1;
+        while (finish < end && tokens[finish].text != ";") ++finish;
+        for (auto eq = i + 2; eq + 1 < finish; ++eq) {
+            if (tokens[eq].text != "=" ||
+                tokens[eq - 1].kind != parser::HdlTokenKind::Identifier) continue;
+            const auto value = fixedDecimalToken(tokens[eq + 1]);
+            if (value && *value > 0 && (eq + 2 == finish || tokens[eq + 2].text == ",")) {
+                parameterDefaults[tokens[eq - 1].text] = *value;
+            }
+        }
+        i = finish;
+    }
     const auto declaredWidth = [&](std::size_t at) -> std::optional<std::size_t> {
         for (auto cursor = at; cursor > begin + 1;) {
             --cursor;
@@ -237,7 +278,7 @@ std::optional<FixedVerilogModuleWidthModel> fixedVerilogModuleWidthModel(
             for (auto between = cursor + 1; between < at; ++between)
                 if (tokens[between].text == "=") return std::nullopt;
             return fixedPackedWidth(tokens, cursor + 1, at,
-                                    allowParameterDefaults ? &parameterDefaults : nullptr);
+                                    parameterDefaults.empty() ? nullptr : &parameterDefaults);
         }
         return std::nullopt;
     };
@@ -253,13 +294,37 @@ std::optional<FixedVerilogModuleWidthModel> fixedVerilogModuleWidthModel(
         model.portWidths[duplicate.name] = std::nullopt;
         model.signalWidths[duplicate.name] = std::nullopt;
     }
+    const auto startsDeclaration = [&](std::size_t idx) -> bool {
+        if (idx <= begin + 2) return true;
+        auto prev = idx - 1;
+        // Skip one or more preceding Verilog attributes: (* key = "val" *)
+        while (prev >= begin + 3 && tokens[prev].text == ")" && tokens[prev - 1].text == "*") {
+            auto open = prev - 1;
+            while (open > begin + 1 && !(tokens[open - 1].text == "(" && tokens[open].text == "*")) --open;
+            if (open <= begin + 1) return false;
+            if (open == begin + 2) return true;
+            prev = open - 2;
+        }
+        const auto& t = tokens[prev].text;
+        if (t == ";" || t == "end" || t == "endcase" || t == "endgenerate" ||
+            t == "endfunction" || t == "endtask") {
+            return true;
+        }
+        // Named block end label: `end : block_name`
+        if (prev >= begin + 4 && tokens[prev - 1].text == ":" &&
+            (tokens[prev - 2].text == "end" || tokens[prev - 2].text == "endgenerate" ||
+             tokens[prev - 2].text == "endfunction" || tokens[prev - 2].text == "endtask")) {
+            return true;
+        }
+        return false;
+    };
     bool inSubprogram = false;
     for (auto i = begin + 2; i < end; ++i) {
         if (tokens[i].text == "function" || tokens[i].text == "task") inSubprogram = true;
         if (tokens[i].text == "endfunction" || tokens[i].text == "endtask") inSubprogram = false;
         if (inSubprogram || (tokens[i].text != "wire" && tokens[i].text != "reg" &&
                             tokens[i].text != "logic" && tokens[i].text != "tri")) continue;
-        if (i > begin + 2 && tokens[i - 1].text != ";") continue;
+        if (!startsDeclaration(i)) continue;
         auto finish = i + 1;
         while (finish < end && tokens[finish].text != ";") ++finish;
         if (finish == end) continue;
@@ -272,8 +337,17 @@ std::optional<FixedVerilogModuleWidthModel> fixedVerilogModuleWidthModel(
                 tokens[next].text != "[") continue;
             auto width = declaredWidth(nameAt);
             if (next < finish && tokens[next].text == "[") width = std::nullopt;
-            if (!model.signalWidths.contains(name)) model.signalWidths.emplace(name, width);
-            else model.signalWidths[name] = std::nullopt;
+            if (!model.signalWidths.contains(name)) {
+                model.signalWidths.emplace(name, width);
+            } else if (model.portWidths.contains(name) && width &&
+                       (!model.signalWidths[name] || *model.signalWidths[name] == 1 ||
+                        *model.signalWidths[name] == *width)) {
+                // Verilog-1995 non-ANSI port re-declaration: output q; reg [7:0] q;
+                model.signalWidths[name] = width;
+                model.portWidths[name] = width;
+            } else {
+                model.signalWidths[name] = std::nullopt;
+            }
             if (next < finish && tokens[next].text == "=") {
                 while (nameAt < finish && tokens[nameAt].text != ",") ++nameAt;
             }

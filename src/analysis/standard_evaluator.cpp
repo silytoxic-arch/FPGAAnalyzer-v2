@@ -65,6 +65,7 @@
 #include <vector>
 
 #include "analysis/standard_evaluator_internal.h"
+#include "analysis/comment_filter.h"
 #include "core/platform_path.h"
 #include <unordered_map>
 
@@ -3751,7 +3752,8 @@ void checkVerilogFullCaseAttribute(AnalysisResult& result, const core::SourceFil
         if (!attributed && slash != std::string::npos && slash < end)
             attributed = nativeFullCaseHotComment(content.substr(slash + 2, end - slash - 2));
         const auto block = content.find("/*", headerEnd);
-        if (!attributed && block != std::string::npos && block < end) {
+        if (!attributed && block != std::string::npos && block < end &&
+            (slash == std::string::npos || block < slash)) {
             const auto close = content.find("*/", block + 2);
             if (close != std::string::npos)
                 attributed = nativeFullCaseHotComment(
@@ -4312,12 +4314,39 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
                      issue.signal.value_or(""));
     }
     if (!vhdl) {
+        bool inBlockComment = false;
         for (std::size_t index = 0; index < lines.size(); ++index) {
-            const auto comment = lines[index].find("//");
+            const auto& line = lines[index];
+            std::size_t comment = std::string::npos;
+            for (std::size_t pos = 0; pos < line.size(); ++pos) {
+                const char c = line[pos];
+                const char next = pos + 1 < line.size() ? line[pos + 1] : '\0';
+                if (inBlockComment) {
+                    if (c == '*' && next == '/') {
+                        inBlockComment = false;
+                        ++pos;
+                    }
+                    continue;
+                }
+                if (c == '/' && next == '*') {
+                    inBlockComment = true;
+                    ++pos;
+                    continue;
+                }
+                if (c == '/' && next == '/') {
+                    comment = pos;
+                    break;
+                }
+            }
             if (comment == std::string::npos) continue;
-            const auto asyncReset = lines[index].find("async_set_reset", comment);
+            // Skip commented-out RTL code lines (e.g. "// // synopsys ..." or "// input rst; // synopsys ...").
+            const std::string_view beforeComment(line.data(), comment);
+            const bool commentOnlyLine = beforeComment.find_first_not_of(" \t\r") == std::string_view::npos;
+            const std::string_view commentBody(line.data() + comment + 2, line.size() - comment - 2);
+            if (commentOnlyLine && looksLikeCommentedRtlCode(commentBody, false)) continue;
+            const auto asyncReset = line.find("async_set_reset", comment);
             const auto syncReset = asyncReset == std::string::npos
-                ? lines[index].find("sync_set_reset", comment)
+                ? line.find("sync_set_reset", comment)
                 : std::string::npos;
             const auto keyword = asyncReset != std::string::npos ? asyncReset : syncReset;
             if (keyword == std::string::npos) continue;
@@ -4974,8 +5003,11 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
         checkVhdlConstantAndDesignUnitNames(result, source, tokens);
         checkVhdlSemanticSignalNames(result, source, tokens);
         checkVhdlStatementLabelSuffixes(result, source, tokens);
+        const auto vhdlLineKinds = classifySourceLines(source);
         const auto bChunks = nativeVhdlTextChunks(source.content(), 511);
         for (std::size_t index = 0; index < bChunks.size(); ++index) {
+            if (index < vhdlLineKinds.size() && vhdlLineKinds[index] == SourceLineKind::CommentedCodeOnly)
+                continue;
             const auto& chunk = bChunks[index];
             std::size_t space = std::string::npos;
             if (chunk.size() > 1 && chunk.back() == '\n' &&
@@ -5010,6 +5042,8 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
         // lines. An unindented first code byte and a leading Tab are accepted;
         // leading spaces before a recognised code byte are reported.
         for (std::size_t index = 0; index < bChunks.size(); ++index) {
+            if (index < vhdlLineKinds.size() && vhdlLineKinds[index] == SourceLineKind::CommentedCodeOnly)
+                continue;
             if (nativeVhdlLeadingSpaceViolation(bChunks[index]))
                 emit(result, "GJB9765.4.14.b.1", source, index + 1, 1,
                      "行首缩进未使用 Tab（原生逐行扫描判断）");
@@ -5370,7 +5404,7 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
             }
             reportDeclarationAlignment(names);
         }
-        const auto cChunks = nativeVhdlTextChunks(source.content());
+        const auto cChunks = nativeVhdlTextChunks(stripBlockCommentsPreservingLines(source.content(), true));
         for (std::size_t chunkIndex = 0; chunkIndex < cChunks.size(); ++chunkIndex) {
             const auto& chunk = cChunks[chunkIndex];
             const auto comment = chunk.find("--");
@@ -5772,7 +5806,7 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
         segmentStart = tokenIndex + 1;
     }
     if (vhdl) {
-        const auto chunks = nativeVhdlTextChunks(source.content());
+        const auto chunks = nativeVhdlTextChunks(stripBlockCommentsPreservingLines(source.content(), true));
         for (std::size_t index = 0; index < chunks.size(); ++index) {
             const auto& chunk = chunks[index];
             const auto comment = chunk.find("--");

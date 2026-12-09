@@ -61,6 +61,7 @@ private:
     void addStructuredWaiverForRow(int row);
     void showWaivedListDialog();
     void showCompareReportDialog();
+    void showFindDialog();
     void filterProblems();
     void updateCheckedProblems();
     void openProject();
@@ -103,6 +104,7 @@ private:
     QAction* autoFixAction_{nullptr};
     QAction* waivedListAction_{nullptr};
     QAction* compareReportAction_{nullptr};
+    QAction* findAction_{nullptr};
     QAction* exportDescriptionsAction_{};
     QAction* exportHtmlAction_{nullptr};
     QAction* exportSarifAction_{nullptr};

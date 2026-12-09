@@ -275,6 +275,160 @@ void testWhiteboxBlackboxHierarchyXml(const std::filesystem::path& dir) {
           "hierarchy.xml includes resolved whitebox submodule sub_wb");
 }
 
+void testCommentedRtlCodeIgnored(const std::filesystem::path& dir) {
+    // 1. Verilog/SV: single-line commented code, block-commented code, and inactive `ifdef 0 block.
+    const auto vFile = dir / "commented_code_test.v";
+    writeFile(vFile,
+        "// File: commented_code_test.v\n"
+        "// Author: tester\n"
+        "// Description: commented RTL isolation test\n"
+        "// History: 2026-12-09 init\n"
+        "module commented_code_test(\n"
+        "    input wire clk,\n"
+        "    input wire d,\n"
+        "    output reg q\n"
+        ");\n"
+        "    // assign long_commented_wire = " + std::string(130, 'a') + ";   \n"
+        "    // input rst; // synopsys async_set_reset \"rst\"\n"
+        "    // // synopsys sync_set_reset \"rst\"\n"
+        "    /*\n"
+        "    `define FAKE_CONST 16\n"
+        "    `include \"C:/fake/path.vh\"\n"
+        "    // synopsys async_set_reset \"rst\"\n"
+        "    always @(posedge clk) begin q <= d; q <= ~d; end   \n"
+        "    wire " + std::string(130, 'b') + ";\n"
+        "    */\n"
+        "    always @(posedge clk) begin\n"
+        "        q <= d;\n"
+        "    end\n"
+        "endmodule\n");
+
+    fpga::analysis::AnalysisOptions genericOpts;
+    genericOpts.enableYosysBackend = false;
+    const auto genericRes = fpga::analysis::Analyzer(genericOpts).analyzePaths({vFile});
+    const bool anyStyleOnComment = std::ranges::any_of(genericRes.violations, [](const auto& v) {
+        return (v.ruleId == "STYLE-001" || v.ruleId == "STYLE-002") && v.line >= 10 && v.line <= 19;
+    });
+    check(!anyStyleOnComment, "STYLE-001/STYLE-002 ignore commented-out Verilog lines");
+
+    fpga::analysis::AnalysisOptions gjbVOpts;
+    gjbVOpts.standardId = "GJB10157-2021";
+    gjbVOpts.enableYosysBackend = false;
+    const auto gjbVRes = fpga::analysis::Analyzer(gjbVOpts).analyzePaths({vFile});
+    const bool anyGjbVOnComment = std::ranges::any_of(gjbVRes.violations, [](const auto& v) {
+        return v.line >= 10 && v.line <= 19;
+    });
+    check(!anyGjbVOnComment, "GJB10157 rules ignore commented-out Verilog code");
+
+    // 2. VHDL: VHDL-2008 /* ... */ block-commented code and -- single-line commented code.
+    const auto vhdlFile = dir / "commented_code_test.vhd";
+    writeFile(vhdlFile,
+        "-- File: commented_code_test.vhd\n"
+        "-- Author: tester\n"
+        "-- Description: commented VHDL isolation test\n"
+        "-- History: 2026-12-09 init\n"
+        "library ieee;\n"
+        "use ieee.std_logic_1164.all;\n"
+        "entity commented_code_test is\n"
+        "\tport(\n"
+        "\t\tclk_i : in std_logic; -- clock\n"
+        "\t\td_i : in std_logic; -- data\n"
+        "\t\tq_o : out std_logic -- output\n"
+        "\t);\n"
+        "end entity;\n"
+        "architecture rtl of commented_code_test is\n"
+        "begin\n"
+        "    -- signal bad_sig:std_logic; q_o<=d_i;   \n"
+        "    /*\n"
+        "    entity broken_commented_entity is port(a:in bit; b:out bit); end entity;\n"
+        "    p_bad: process(clk_i) begin q_o<=d_i; q_o<=not d_i; if(d_i='1') then null; end if; end process;   \n"
+        "    " + std::string(100, 'x') + ";\n"
+        "    */\n"
+        "\tp_main : process(clk_i)\n"
+        "\tbegin\n"
+        "\t\tif rising_edge(clk_i) then\n"
+        "\t\t\tq_o <= d_i;\n"
+        "\t\tend if;\n"
+        "\tend process;\n"
+        "end architecture;\n");
+
+    fpga::analysis::AnalysisOptions gjbVhdlOpts;
+    gjbVhdlOpts.standardId = "GJB9765-2020";
+    gjbVhdlOpts.enableYosysBackend = false;
+    const auto gjbVhdlRes = fpga::analysis::Analyzer(gjbVhdlOpts).analyzePaths({vhdlFile});
+    const bool anyVhdlOnComment = std::ranges::any_of(gjbVhdlRes.violations, [](const auto& v) {
+        return v.line >= 16 && v.line <= 21;
+    });
+    check(!anyVhdlOnComment, "GJB9765 rules ignore VHDL -- and /* ... */ commented-out code");
+}
+
+void testIncludeMacroAndAttributeFsmCaseWidth(const std::filesystem::path& dir) {
+    const auto defFile = dir / "flash_ctrl_define.v";
+    const auto ctrlFile = dir / "flash_spi_ctrl.v";
+    const auto topFile = dir / "flash_top.v";
+    writeFile(defFile,
+        "`define STATE_W 8\n"
+        "`define IDLE 8'h00\n"
+        "`define RDID_WAIT 8'h01\n"
+        "`define RDID_ING 8'h02\n");
+    writeFile(ctrlFile,
+        "`include \"flash_ctrl_define.v\"\n"
+        "module flash_spi_ctrl #(\n"
+        "    parameter ADDR_WIDTH = 3\n"
+        ")(\n"
+        "    input wire clk,\n"
+        "    input wire rst,\n"
+        "    output reg [ADDR_WIDTH-1:0] addr_o\n"
+        ");\n"
+        "    always @(posedge clk) begin\n"
+        "        addr_o <= {ADDR_WIDTH{1'b0}};\n"
+        "    end\n"
+        "    /***************FSM**********************/\n"
+        "    (* fsm_safe_state = \"auto_safe_state\" *)reg [7:0] current_state=`IDLE;\n"
+        "    (* fsm_safe_state = \"auto_safe_state\" *)reg [7:0] next_state=`IDLE;\n"
+        "    localparam ST2_W = 8;\n"
+        "    reg [ST2_W-1:0] aux_state;\n"
+        "    always @(posedge clk or posedge rst) begin\n"
+        "        if (rst) begin\n"
+        "            current_state <= `IDLE;\n"
+        "            aux_state <= `IDLE;\n"
+        "            addr_o <= {ADDR_WIDTH{1'b0}};\n"
+        "        end else begin\n"
+        "            current_state <= next_state;\n"
+        "            aux_state <= next_state;\n"
+        "        end\n"
+        "    end\n"
+        "    always @(*) begin\n"
+        "        if (rst) next_state = `IDLE;\n"
+        "        else case (current_state)\n"
+        "            `IDLE: next_state = `RDID_WAIT;\n"
+        "            `RDID_WAIT: next_state = `RDID_ING;\n"
+        "            default: next_state = `IDLE;\n"
+        "        endcase\n"
+        "    end\n"
+        "    always @(*) begin\n"
+        "        case (aux_state)\n"
+        "            `IDLE: addr_o = {ADDR_WIDTH{1'b0}};\n"
+        "            default: addr_o = {ADDR_WIDTH{1'b0}};\n"
+        "        endcase\n"
+        "    end\n"
+        "endmodule\n");
+    writeFile(topFile,
+        "module flash_top(input wire clk, input wire rst, output wire [3:0] addr_o);\n"
+        "    flash_spi_ctrl #(.ADDR_WIDTH(4)) u_ctrl(.clk(clk), .rst(rst), .addr_o(addr_o));\n"
+        "endmodule\n");
+
+    fpga::analysis::AnalysisOptions opts;
+    opts.standardId = "GJB10157-2021";
+    opts.enableYosysBackend = false;
+    opts.includeDirectories = {dir};
+    const auto res = fpga::analysis::Analyzer(opts).analyzePaths({ctrlFile, topFile});
+    const bool anyR11_3 = std::ranges::any_of(res.violations, [](const auto& v) {
+        return v.ruleId == "GJB10157.9.2.3";
+    });
+    check(!anyR11_3, "GJB10157.9.2.3 resolves 8-bit FSM state width with `include macros, attributes, and localparam in parameterized modules");
+}
+
 } // namespace
 
 int main() {
@@ -287,6 +441,8 @@ int main() {
     testRulesetIoAndDecoupledSeverity(root);
     testFactLayersSnippetsAndGjb9765_4_10_g(root);
     testWhiteboxBlackboxHierarchyXml(root);
+    testCommentedRtlCodeIgnored(root);
+    testIncludeMacroAndAttributeFsmCaseWidth(root);
 
     std::filesystem::remove_all(root, ec);
     if (gFailures != 0) {

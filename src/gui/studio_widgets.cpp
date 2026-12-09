@@ -1,10 +1,13 @@
 #include "gui/studio_widgets.h"
 #include <QAbstractItemView>
 #include <QApplication>
+#include <QEnterEvent>
+#include <QFontMetrics>
 #include <QFrame>
 #include <QListView>
 #include <QMenu>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -106,31 +109,427 @@ void RuleSetComboBox::paintEvent(QPaintEvent*) {
     QPainterPath arrow;const auto x=width()-19.0,y=height()/2.0;arrow.moveTo(x-3.8,y-1.8);arrow.lineTo(x,y+2.2);arrow.lineTo(x+3.8,y-1.8);
     painter.setPen(QPen(QColor(dark?"#97A0B3":"#5E6574"),1.5,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));painter.drawPath(arrow);
 }
+
+StudioComboBox::StudioComboBox(QWidget* parent) : QComboBox(parent) {
+    setMinimumHeight(34);
+    setCursor(Qt::PointingHandCursor);
+    popup_ = new QFrame(this, Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint);
+    popup_->setObjectName(QStringLiteral("studioComboPopup"));
+    popup_->setAttribute(Qt::WA_TranslucentBackground, true);
+    popup_->installEventFilter(this);
+
+    auto* outerLay = new QVBoxLayout(popup_);
+    outerLay->setContentsMargins(0, 0, 0, 0);
+    outerLay->setSpacing(0);
+
+    card_ = new QFrame(popup_);
+    card_->setObjectName(QStringLiteral("studioComboPopupCard"));
+    outerLay->addWidget(card_);
+
+    auto* cardLay = new QVBoxLayout(card_);
+    cardLay->setContentsMargins(5, 5, 5, 5);
+    cardLay->setSpacing(0);
+
+    scrollArea_ = new QScrollArea(card_);
+    scrollArea_->setObjectName(QStringLiteral("studioComboScroll"));
+    scrollArea_->setFrameShape(QFrame::NoFrame);
+    scrollArea_->setWidgetResizable(true);
+    scrollArea_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scrollArea_->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    scrollArea_->viewport()->setAutoFillBackground(false);
+
+    optionsHost_ = new QWidget(scrollArea_);
+    optionsHost_->setObjectName(QStringLiteral("studioComboHost"));
+    optionsLayout_ = new QVBoxLayout(optionsHost_);
+    optionsLayout_->setContentsMargins(0, 0, 0, 0);
+    optionsLayout_->setSpacing(2);
+    scrollArea_->setWidget(optionsHost_);
+    cardLay->addWidget(scrollArea_);
+
+    connect(this, &QComboBox::currentIndexChanged, this, [this] { update(); });
+}
+
+void StudioComboBox::setDark(bool dark) {
+    hasExplicitDark_ = true;
+    dark_ = dark;
+    update();
+}
+
+bool StudioComboBox::effectiveDark() const {
+    if (hasExplicitDark_) return dark_;
+    const QWidget* ref = window() ? window() : this;
+    return ref->palette().color(QPalette::Window).lightness() < 128;
+}
+
+void StudioComboBox::rebuildPopupOptions() {
+    for (auto* btn : options_) {
+        optionsLayout_->removeWidget(btn);
+        btn->deleteLater();
+    }
+    options_.clear();
+
+    const int itemCount = count();
+    const int cur = currentIndex();
+    for (int i = 0; i < itemCount; ++i) {
+        auto* btn = new QPushButton(optionsHost_);
+        btn->setObjectName(QStringLiteral("studioComboOption"));
+        btn->setCheckable(true);
+        btn->setChecked(i == cur);
+        btn->setFixedHeight(32);
+        btn->setCursor(Qt::PointingHandCursor);
+        btn->setAccessibleName(itemText(i));
+
+        auto* row = new QHBoxLayout(btn);
+        row->setContentsMargins(10, 0, 10, 0);
+        row->setSpacing(8);
+        auto* label = new QLabel(itemText(i), btn);
+        label->setObjectName(i == cur ? QStringLiteral("studioComboOptionTextSelected")
+                                      : QStringLiteral("studioComboOptionText"));
+        auto* check = new QLabel(i == cur ? QStringLiteral("✓") : QString(), btn);
+        check->setObjectName(QStringLiteral("studioComboOptionCheck"));
+        check->setFixedWidth(16);
+        check->setAlignment(Qt::AlignCenter);
+        row->addWidget(label, 1);
+        row->addWidget(check);
+        for (auto* child : btn->findChildren<QLabel*>()) {
+            child->setAttribute(Qt::WA_TransparentForMouseEvents);
+        }
+        btn->installEventFilter(this);
+        optionsLayout_->addWidget(btn);
+        options_.push_back(btn);
+        connect(btn, &QPushButton::clicked, this, [this, i] {
+            setCurrentIndex(i);
+            hidePopup();
+            setFocus(Qt::PopupFocusReason);
+        });
+    }
+}
+
+void StudioComboBox::showPopup() {
+    if (!isEnabled() || count() == 0) return;
+    const bool dark = effectiveDark();
+    rebuildPopupOptions();
+    popup_->setStyleSheet(studioStyleSheet(dark));
+
+    const QFontMetrics fm(font());
+    int maxTextWidth = 0;
+    for (int i = 0; i < count(); ++i) {
+        maxTextWidth = std::max(maxTextWidth, fm.horizontalAdvance(itemText(i)));
+    }
+    const int visibleRows = std::min(count(), 10);
+    const bool needsScroll = count() > 10;
+    const int popupWidth = std::max(width(), maxTextWidth + (needsScroll ? 68 : 54));
+    const int contentHeight = visibleRows * 32 + std::max(0, visibleRows - 1) * 2;
+    const int popupHeight = contentHeight + 12;
+
+    int finalWidth = popupWidth;
+    auto point = mapToGlobal(QPoint(0, height() + 4));
+    if (const auto* activeScreen = screen() ? screen() : QApplication::primaryScreen()) {
+        const auto available = activeScreen->availableGeometry();
+        finalWidth = std::min(finalWidth, std::max(180, available.width() - 24));
+        point.setX(std::clamp(point.x(), available.left() + 8,
+            std::max(available.left() + 8, available.right() - finalWidth - 8)));
+        if (point.y() + popupHeight > available.bottom() - 8) {
+            point.setY(std::max(available.top() + 8, mapToGlobal(QPoint(0, 0)).y() - popupHeight - 4));
+        }
+    }
+    popup_->setFixedSize(finalWidth, popupHeight);
+    popup_->move(point);
+    popup_->ensurePolished();
+    popup_->layout()->activate();
+    popup_->show();
+    if (!options_.isEmpty()) {
+        const int idx = std::clamp(currentIndex(), 0, static_cast<int>(options_.size()) - 1);
+        options_[idx]->setFocus(Qt::PopupFocusReason);
+        scrollArea_->ensureWidgetVisible(options_[idx], 0, 8);
+    }
+    update();
+}
+
+void StudioComboBox::hidePopup() {
+    if (popup_) popup_->hide();
+    QComboBox::hidePopup();
+    update();
+}
+
+void StudioComboBox::mousePressEvent(QMouseEvent* event) {
+    if (event->button() == Qt::LeftButton) {
+        setFocus(Qt::MouseFocusReason);
+        if (popup_->isVisible()) hidePopup();
+        else showPopup();
+        event->accept();
+        return;
+    }
+    QComboBox::mousePressEvent(event);
+}
+
+void StudioComboBox::keyPressEvent(QKeyEvent* event) {
+    if (event->key() == Qt::Key_Space || event->key() == Qt::Key_Return ||
+        event->key() == Qt::Key_Enter || event->key() == Qt::Key_Down) {
+        showPopup();
+        event->accept();
+        return;
+    }
+    if (event->key() == Qt::Key_Escape) {
+        hidePopup();
+        event->accept();
+        return;
+    }
+    QComboBox::keyPressEvent(event);
+}
+
+void StudioComboBox::enterEvent(QEnterEvent* event) {
+    hovered_ = true;
+    update();
+    QComboBox::enterEvent(event);
+}
+
+void StudioComboBox::leaveEvent(QEvent* event) {
+    hovered_ = false;
+    update();
+    QComboBox::leaveEvent(event);
+}
+
+bool StudioComboBox::eventFilter(QObject* object, QEvent* event) {
+    if (object == popup_ && event->type() == QEvent::Hide) {
+        update();
+    } else if (event->type() == QEvent::KeyPress && !options_.isEmpty()) {
+        auto* key = static_cast<QKeyEvent*>(event);
+        auto* button = qobject_cast<QPushButton*>(object);
+        const int index = options_.indexOf(button);
+        if (key->key() == Qt::Key_Escape) {
+            hidePopup();
+            setFocus();
+            return true;
+        }
+        if ((key->key() == Qt::Key_Up || key->key() == Qt::Key_Down) && index >= 0) {
+            const int next = (index + (key->key() == Qt::Key_Down ? 1 : options_.size() - 1)) % options_.size();
+            options_[next]->setFocus();
+            scrollArea_->ensureWidgetVisible(options_[next], 0, 8);
+            return true;
+        }
+        if (key->key() == Qt::Key_Home || key->key() == Qt::Key_End) {
+            const int target = key->key() == Qt::Key_Home ? 0 : options_.size() - 1;
+            options_[target]->setFocus();
+            scrollArea_->ensureWidgetVisible(options_[target], 0, 8);
+            return true;
+        }
+        if ((key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter) && button) {
+            button->click();
+            return true;
+        }
+    }
+    return QComboBox::eventFilter(object, event);
+}
+
+void StudioComboBox::paintEvent(QPaintEvent*) {
+    const bool dark = effectiveDark();
+    const bool open = popup_ && popup_->isVisible();
+    QPainter painter(this);
+    painter.setRenderHint(QPainter::Antialiasing);
+
+    const QColor border = (hasFocus() || open)
+        ? QColor(dark ? "#4DA3FF" : "#0071E3")
+        : hovered_
+            ? QColor(dark ? "#3D4456" : "#BCC3D2")
+            : QColor(dark ? "#2E3342" : "#D8DCE6");
+    const QColor bg = isEnabled()
+        ? QColor(dark ? "#1E212A" : "#FFFFFF")
+        : QColor(dark ? "#16181F" : "#F4F5F7");
+    painter.setPen(QPen(border, (hasFocus() || open) ? 1.5 : 1.0));
+    painter.setBrush(bg);
+    painter.drawRoundedRect(QRectF(rect()).adjusted(0.8, 0.8, -0.8, -0.8), 7.5, 7.5);
+
+    painter.setOpacity(isEnabled() ? 1.0 : 0.5);
+    painter.setPen(QColor(dark ? "#F2F4F8" : "#1A1D24"));
+    const QRect textRect(11, 0, std::max(0, width() - 38), height());
+    const QString shown = fontMetrics().elidedText(currentText(), Qt::ElideRight, textRect.width());
+    painter.drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft, shown);
+
+    QPainterPath arrow;
+    const double x = width() - 16.0;
+    const double y = height() / 2.0;
+    if (open) {
+        arrow.moveTo(x - 3.6, y + 1.8);
+        arrow.lineTo(x, y - 2.0);
+        arrow.lineTo(x + 3.6, y + 1.8);
+    } else {
+        arrow.moveTo(x - 3.6, y - 1.8);
+        arrow.lineTo(x, y + 2.0);
+        arrow.lineTo(x + 3.6, y - 1.8);
+    }
+    painter.setPen(QPen(QColor(dark ? "#97A0B3" : "#5E6574"), 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    painter.drawPath(arrow);
+}
 HdlHighlighter::HdlHighlighter(QTextDocument* document):QSyntaxHighlighter(document){}
 void HdlHighlighter::setDark(bool dark){dark_=dark;rehighlight();}
 void HdlHighlighter::highlightBlock(const QString& text) {
-    const auto mark=[&](const QRegularExpression& regex,const QColor& color){QTextCharFormat format;format.setForeground(color);auto matches=regex.globalMatch(text);while(matches.hasNext()){const auto match=matches.next();setFormat(match.capturedStart(),match.capturedLength(),format);}};
-    static const QRegularExpression keyword(QStringLiteral(R"(\b(module|endmodule|input|output|inout|wire|reg|logic|always|always_ff|always_comb|always_latch|assign|begin|end|if|else|elsif|posedge|negedge|parameter|localparam|case|casex|casez|endcase|default|generate|endgenerate|function|endfunction|task|endtask|for|while|entity|architecture|signal|variable|constant|process|then|is|of|port|generic|component|library|use|when|others|downto|to|std_logic|std_logic_vector|rising_edge|falling_edge)\b)"),QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression keyword(QStringLiteral(R"(\b(module|endmodule|input|output|inout|wire|reg|logic|always|always_ff|always_comb|always_latch|assign|begin|end|if|else|elsif|posedge|negedge|parameter|localparam|case|casex|casez|endcase|default|generate|endgenerate|function|endfunction|task|endtask|for|while|entity|architecture|signal|variable|constant|process|then|is|of|port|generic|component|library|use|when|others|downto|to|std_logic|std_logic_vector|rising_edge|falling_edge)\b)"), QRegularExpression::CaseInsensitiveOption);
     static const QRegularExpression number(QStringLiteral(R"(\b[0-9]+(?:'[sS]?[bBoOdDhH][a-fA-F0-9_xXzZ?]+)?)"));
-    static const QRegularExpression string(QStringLiteral(R"("(?:\\.|[^"\\])*")"));
-    static const QRegularExpression comment(QStringLiteral(R"(//[^\n]*|--[^\n]*)"));
-    mark(keyword,QColor(dark_?"#C678DD":"#9B2393"));mark(number,QColor(dark_?"#61AFEF":"#1C00CF"));mark(string,QColor(dark_?"#E5C07B":"#C41A16"));mark(comment,QColor(dark_?"#7F8C98":"#5D6C79"));
-    setCurrentBlockState(0);int at=previousBlockState()==1?0:text.indexOf("/*");
-    while(at>=0){const auto end=text.indexOf("*/",at+2);const int length=end<0?text.size()-at:end-at+2;QTextCharFormat format;format.setForeground(QColor(dark_?"#98b7a0":"#65756a"));setFormat(at,length,format);if(end<0){setCurrentBlockState(1);break;}at=text.indexOf("/*",at+length);}
+
+    QTextCharFormat keywordFmt;
+    keywordFmt.setForeground(QColor(dark_ ? "#C678DD" : "#9B2393"));
+    QTextCharFormat numberFmt;
+    numberFmt.setForeground(QColor(dark_ ? "#61AFEF" : "#1C00CF"));
+    QTextCharFormat stringFmt;
+    stringFmt.setForeground(QColor(dark_ ? "#E5C07B" : "#C41A16"));
+    QTextCharFormat lineCommentFmt;
+    lineCommentFmt.setForeground(QColor(dark_ ? "#7F8C98" : "#5D6C79"));
+    QTextCharFormat blockCommentFmt;
+    blockCommentFmt.setForeground(QColor(dark_ ? "#98b7a0" : "#65756a"));
+
+    auto highlightCodeSpan = [&](int start, int length) {
+        if (length <= 0) return;
+        const QString slice = text.mid(start, length);
+        for (auto it = keyword.globalMatch(slice); it.hasNext();) {
+            const auto m = it.next();
+            setFormat(start + m.capturedStart(), m.capturedLength(), keywordFmt);
+        }
+        for (auto it = number.globalMatch(slice); it.hasNext();) {
+            const auto m = it.next();
+            setFormat(start + m.capturedStart(), m.capturedLength(), numberFmt);
+        }
+    };
+
+    const int n = static_cast<int>(text.size());
+    bool inBlock = previousBlockState() == 1;
+    setCurrentBlockState(0);
+
+    int i = 0;
+    int codeStart = inBlock ? -1 : 0;
+    int blockStart = inBlock ? 0 : -1;
+
+    while (i < n) {
+        if (inBlock) {
+            if (i + 1 < n && text[i] == QLatin1Char('*') && text[i + 1] == QLatin1Char('/')) {
+                i += 2;
+                setFormat(blockStart, i - blockStart, blockCommentFmt);
+                inBlock = false;
+                blockStart = -1;
+                codeStart = i;
+                continue;
+            }
+            ++i;
+            continue;
+        }
+
+        const QChar ch = text[i];
+        const QChar next = (i + 1 < n) ? text[i + 1] : QChar();
+
+        // Single-line comments (// or --): consume to end of line so //*** never starts a block comment.
+        if ((ch == QLatin1Char('/') && next == QLatin1Char('/')) ||
+            (ch == QLatin1Char('-') && next == QLatin1Char('-'))) {
+            if (codeStart >= 0 && i > codeStart) highlightCodeSpan(codeStart, i - codeStart);
+            setFormat(i, n - i, lineCommentFmt);
+            codeStart = -1;
+            i = n;
+            break;
+        }
+
+        // Multi-line block comment start: /*
+        if (ch == QLatin1Char('/') && next == QLatin1Char('*')) {
+            if (codeStart >= 0 && i > codeStart) highlightCodeSpan(codeStart, i - codeStart);
+            codeStart = -1;
+            inBlock = true;
+            blockStart = i;
+            i += 2;
+            continue;
+        }
+
+        // String literal: "..." (ignore // or /* inside strings)
+        if (ch == QLatin1Char('"')) {
+            if (codeStart >= 0 && i > codeStart) highlightCodeSpan(codeStart, i - codeStart);
+            const int strStart = i++;
+            while (i < n) {
+                if (text[i] == QLatin1Char('\\') && i + 1 < n) {
+                    i += 2;
+                    continue;
+                }
+                if (text[i] == QLatin1Char('"')) {
+                    ++i;
+                    break;
+                }
+                ++i;
+            }
+            setFormat(strStart, i - strStart, stringFmt);
+            codeStart = i;
+            continue;
+        }
+
+        ++i;
+    }
+
+    if (inBlock) {
+        setFormat(blockStart, n - blockStart, blockCommentFmt);
+        setCurrentBlockState(1);
+    } else if (codeStart >= 0 && n > codeStart) {
+        highlightCodeSpan(codeStart, n - codeStart);
+    }
 }
-namespace {class Gutter final:public QWidget{public:explicit Gutter(SourceEditor* editor):QWidget(editor),editor_(editor){setObjectName("sourceGutter");}void paintEvent(QPaintEvent* e)override{editor_->paintGutter(e);}private:SourceEditor* editor_;};}
+namespace {
+class Gutter final : public QWidget {
+public:
+    explicit Gutter(SourceEditor* editor) : QWidget(editor), editor_(editor) {
+        setObjectName("sourceGutter");
+        setCursor(Qt::PointingHandCursor);
+    }
+    void paintEvent(QPaintEvent* e) override { editor_->paintGutter(e); }
+    void mousePressEvent(QMouseEvent* e) override {
+        if (e->button() == Qt::LeftButton) {
+            editor_->selectLineAtY(static_cast<int>(e->position().y()));
+            e->accept();
+            return;
+        }
+        QWidget::mousePressEvent(e);
+    }
+private:
+    SourceEditor* editor_;
+};
+}
 SourceEditor::SourceEditor(QWidget* parent):QPlainTextEdit(parent) {
     gutter_=new Gutter(this);highlighter_=new HdlHighlighter(document());
+    setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+    viewport()->setCursor(Qt::IBeamCursor);
     connect(this,&QPlainTextEdit::blockCountChanged,this,[this]{setViewportMargins(gutterWidth(),0,0,0);});
     connect(this,&QPlainTextEdit::updateRequest,this,[this](const QRect& r,int dy){if(dy)gutter_->scroll(0,dy);else gutter_->update(0,r.y(),gutter_->width(),r.height());});
     connect(this,&QPlainTextEdit::cursorPositionChanged,this,[this]{highlightLine();});
     connect(this,&QPlainTextEdit::textChanged,this,[this]{highlightLine();});
     setViewportMargins(gutterWidth(),0,0,0);setTabStopDistance(fontMetrics().horizontalAdvance(' ')*4);
 }
+void SourceEditor::selectLineAtY(int y) {
+    auto block = firstVisibleBlock();
+    while (block.isValid()) {
+        const auto geom = blockBoundingGeometry(block).translated(contentOffset());
+        if (y >= geom.top() && y <= geom.bottom()) {
+            QTextCursor cursor(block);
+            setTextCursor(cursor);
+            setFocus(Qt::MouseFocusReason);
+            break;
+        }
+        if (geom.top() > y) break;
+        block = block.next();
+    }
+}
 int SourceEditor::gutterWidth()const{return 30+fontMetrics().horizontalAdvance('9')*std::max(2,static_cast<int>(QString::number(blockCount()).size()));}
 void SourceEditor::resizeEvent(QResizeEvent* event){QPlainTextEdit::resizeEvent(event);const auto r=contentsRect();gutter_->setGeometry(r.left(),r.top(),gutterWidth(),r.height());}
 void SourceEditor::setDark(bool dark){dark_=dark;highlighter_->setDark(dark);gutter_->update();highlightLine();}
 void SourceEditor::setDiagnostics(const QMap<int, int>& lineSeverities){diagnostics_=lineSeverities;gutter_->update();highlightLine();}
+void SourceEditor::setSearchHighlight(const QString& query, bool matchCase, bool wholeWord,
+                                      int activeStart, int activeLength) {
+    searchQuery_ = query;
+    searchMatchCase_ = matchCase;
+    searchWholeWord_ = wholeWord;
+    searchActiveStart_ = activeStart;
+    searchActiveLength_ = activeLength;
+    highlightLine();
+}
+void SourceEditor::clearSearchHighlight() {
+    if (searchQuery_.isEmpty() && searchActiveStart_ < 0) return;
+    searchQuery_.clear();
+    searchActiveStart_ = -1;
+    searchActiveLength_ = 0;
+    highlightLine();
+}
 void SourceEditor::highlightLine(){
     if (document()->isEmpty()) {
         setExtraSelections({});
@@ -157,6 +556,33 @@ void SourceEditor::highlightLine(){
     line.cursor=textCursor();
     line.cursor.clearSelection();
     selections.push_back(line);
+
+    if (!searchQuery_.isEmpty()) {
+        QTextDocument::FindFlags flags;
+        if (searchMatchCase_) flags |= QTextDocument::FindCaseSensitively;
+        if (searchWholeWord_) flags |= QTextDocument::FindWholeWords;
+        QTextCursor cursor(document());
+        int matchCount = 0;
+        constexpr int kMaxInlineHighlights = 2000;
+        while (matchCount < kMaxInlineHighlights) {
+            cursor = document()->find(searchQuery_, cursor, flags);
+            if (cursor.isNull()) break;
+            QTextEdit::ExtraSelection hit;
+            const bool isActive = searchActiveStart_ >= 0 &&
+                cursor.selectionStart() == searchActiveStart_ &&
+                (cursor.selectionEnd() - cursor.selectionStart()) == searchActiveLength_;
+            if (isActive) {
+                hit.format.setBackground(QColor(dark_ ? "#22C55E" : "#4ADE80"));
+                hit.format.setForeground(QColor(dark_ ? "#052E16" : "#0F172A"));
+            } else {
+                hit.format.setBackground(QColor(dark_ ? "#1E4620" : "#BBF7D0"));
+                hit.format.setForeground(QColor(dark_ ? "#DCFCE7" : "#14532D"));
+            }
+            hit.cursor = cursor;
+            selections.push_back(hit);
+            ++matchCount;
+        }
+    }
     setExtraSelections(selections);
 }
 void SourceEditor::paintGutter(QPaintEvent* event){
@@ -238,14 +664,16 @@ QString studioStyleSheet(bool dark) {
         QLabel#tablePanelTitle, QWidget#statisticsTitleBar { background: @subtle; color: @ink; font-weight: 600; font-size: 12px; border-bottom: 1px solid @border; border-top-left-radius: 10px; border-top-right-radius: 10px; }
         QLabel#statisticsPanelTitle { color: @ink; font-weight: 600; font-size: 12px; }
         QLabel#notice { color: @secondary; background: transparent; font-size: 11px; padding: 6px 4px; }
-        QPlainTextEdit { color: @ink; background: @surface; border: 0; padding: 10px; selection-background-color: @selection; selection-color: @ink; }
-        QPlainTextEdit#sourceEditor { font-family: "SF Mono", Menlo, "Cascadia Mono", Consolas, monospace; font-size: 12.5px; }
-        QTreeWidget { background: transparent; color: @ink; border: 0; outline: 0; }
-        QTreeWidget::item { padding: 6px 4px; border-radius: 6px; border: none; outline: none; }
+        QPlainTextEdit { color: @ink; background: @surface; border: 0; padding: 10px; selection-background-color: @textSelection; selection-color: @textSelectionInk; }
+        QPlainTextEdit#sourceEditor { font-family: "SF Mono", Menlo, "Cascadia Mono", Consolas, monospace; font-size: 12.5px; selection-background-color: @textSelection; selection-color: @textSelectionInk; }
+        QTreeWidget { background: transparent; color: @ink; border: 0; outline: 0; show-decoration-selected: 0; }
+        QTreeWidget::item { padding: 4px 4px; border-radius: 6px; border: none; outline: none; }
         QTreeWidget::item:hover { background: @navHover; }
         QTreeWidget::item:selected { background: @selection; color: @accent; font-weight: 500; }
-        QTreeWidget::branch { background: transparent; border: none; }
-        QTreeWidget::branch:selected { background: transparent; border: none; }
+        QTreeWidget::branch { background: transparent; border: none; image: none; }
+        QTreeWidget::branch:hover, QTreeWidget::branch:selected, QTreeWidget::branch:selected:active, QTreeWidget::branch:selected:!active { background: transparent; border: none; }
+        QTreeWidget::branch:has-children:!has-siblings:closed, QTreeWidget::branch:closed:has-children:has-siblings { background: transparent; border: none; image: url(:/branding/tree-closed-@theme.png); }
+        QTreeWidget::branch:open:has-children:!has-siblings, QTreeWidget::branch:open:has-children:has-siblings { background: transparent; border: none; image: url(:/branding/tree-open-@theme.png); }
         QTableWidget { background: @surface; alternate-background-color: @subtle; color: @ink; border: 0; gridline-color: @grid; selection-background-color: @selection; selection-color: @ink; outline: 0; }
         QTableWidget::item { padding: 6px 10px; border-bottom: 1px solid @grid; }
         QTableWidget::item:selected { background: @selection; color: @ink; }
@@ -257,8 +685,17 @@ QString studioStyleSheet(bool dark) {
         QMenu { border: 1px solid @border; padding: 5px; border-radius: 9px; }
         QMenu::item { padding: 7px 18px; border-radius: 5px; }
         QMenu::item:selected { background: @primary; color: #FFFFFF; }
-        QFrame#ruleSetPopup { background: transparent; border: 0; }
+        QFrame#ruleSetPopup, QFrame#studioComboPopup { background: transparent; border: 0; }
         QFrame#ruleSetPopupCard { background: @surface; border: 1px solid @borderStrong; border-radius: 12px; }
+        QFrame#studioComboPopupCard { background: @surface; border: 1px solid @borderStrong; border-radius: 10px; }
+        QScrollArea#studioComboScroll, QWidget#studioComboHost { background: transparent; border: 0; }
+        QPushButton#studioComboOption { min-height: 32px; max-height: 32px; border: 0; border-radius: 6px; background: transparent; padding: 0; text-align: left; }
+        QPushButton#studioComboOption:hover, QPushButton#studioComboOption:focus { background: @subtle; }
+        QPushButton#studioComboOption:checked { background: @selection; }
+        QPushButton#studioComboOption QLabel { background: transparent; border: 0; }
+        QLabel#studioComboOptionText { color: @ink; font-size: 13px; font-weight: 400; }
+        QLabel#studioComboOptionTextSelected { color: @accent; font-size: 13px; font-weight: 600; }
+        QLabel#studioComboOptionCheck { color: @accent; font-size: 13px; font-weight: 700; }
         QPushButton#ruleOption { min-height: 62px; max-height: 62px; border: 0; border-radius: 8px; background: @surface; padding: 0; text-align: left; }
         QPushButton#ruleOption:hover, QPushButton#ruleOption:focus { background: @subtle; border: 1px solid @accent; }
         QPushButton#ruleOption:checked { background: @selection; }
@@ -300,9 +737,12 @@ QString studioStyleSheet(bool dark) {
         {"@scrollThumb",dark?"#3E4556":"#C8CDD9"},
         {"@accent",dark?"#4DA3FF":"#0071E3"},
         {"@selection",dark?"#1B3554":"#E7F2FE"},
+        {"@textSelection",dark?"#265D97":"#B3D7FF"},
+        {"@textSelectionInk",dark?"#FFFFFF":"#1A1D24"},
         {"@primaryHover",dark?"#3196FF":"#0077ED"},
         {"@primaryPressed",dark?"#0062CC":"#005BBF"},
-        {"@primary",dark?"#0A84FF":"#0071E3"}
+        {"@primary",dark?"#0A84FF":"#0071E3"},
+        {"@theme",dark?"dark":"light"}
     };
     for(const auto& [key,value]:colors)css.replace(key,value);
     return css;

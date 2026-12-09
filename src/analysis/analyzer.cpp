@@ -1,5 +1,6 @@
 #include "analysis/analyzer.h"
 #include "analysis/analysis_cache.h"
+#include "analysis/comment_filter.h"
 #include "analysis/rtl_ir.h"
 #include "analysis/timing_model_merge.h"
 #include "analysis/structure_model.h"
@@ -222,14 +223,25 @@ std::vector<const core::SourceFile*> waiverInputViews(std::span<const core::Sour
 
 void analyzeCommon(const core::SourceFile& source, const std::vector<Line>& lines,
                    AnalysisResult& result) {
-    for (const auto& line : lines) {
+    const bool vhdl = source.language() == core::HdlLanguage::Vhdl;
+    const auto lineKinds = classifySourceLines(source);
+    const auto strippedText = stripRtlCommentsPreservingLines(source.content(), vhdl);
+    const auto strippedLines = splitLines(strippedText);
+    for (std::size_t idx = 0; idx < lines.size(); ++idx) {
+        const auto& line = lines[idx];
+        const auto kind = idx < lineKinds.size() ? lineKinds[idx] : SourceLineKind::HasLiveCode;
+        // Skip pure comment lines and commented-out RTL code blocks completely.
+        if (kind == SourceLineKind::CommentedCodeOnly || kind == SourceLineKind::ProseCommentOnly) {
+            continue;
+        }
         if (!line.text.empty() && (line.text.back() == ' ' || line.text.back() == '\t')) {
             addViolation(result, "STYLE-001", Severity::Info, "Trailing whitespace",
                          "The line ends with whitespace, which creates noisy diffs.",
                          "Remove whitespace at the end of the line.", source.path(), line.number,
                          line.text.size());
         }
-        if (line.text.size() > 120) {
+        const auto& codeText = idx < strippedLines.size() ? strippedLines[idx].text : line.text;
+        if (codeText.size() > 120) {
             addViolation(result, "STYLE-002", Severity::Info, "Line exceeds 120 columns",
                          "Long HDL lines are harder to review and maintain.",
                          "Wrap the expression or declaration across multiple lines.",
@@ -1256,6 +1268,30 @@ std::vector<std::optional<parser::FrontendPreprocessorResult>> prepareFrontendIn
     return inputs;
 }
 
+void filterCommentedCodeViolations(AnalysisResult& result,
+                                   std::span<const core::SourceFile> sources) {
+    if (result.violations.empty() || sources.empty()) return;
+    std::map<std::filesystem::path, std::vector<SourceLineKind>> masks;
+    for (const auto& source : sources) {
+        masks.emplace(source.path().lexically_normal(), classifySourceLines(source));
+    }
+    std::erase_if(result.violations, [&](const Violation& v) {
+        if (v.line == 0 || v.file.empty()) return false;
+        // File-level / comment-syntax / comment-ratio / genuine synthesis-pragma rules stay intact.
+        if (v.ruleId == "SYNTAX-UNTERMINATED-COMMENT" ||
+            v.ruleId == "GJB10157.5.1.1" ||
+            v.ruleId == "GJB10157.5.1.8" ||
+            v.ruleId == "GJB9765.4.13.a" ||
+            v.ruleId == "GJB10157.12.1") {
+            return false;
+        }
+        const auto it = masks.find(v.file.lexically_normal());
+        if (it == masks.end()) return false;
+        const std::size_t idx = v.line - 1;
+        return idx < it->second.size() && it->second[idx] == SourceLineKind::CommentedCodeOnly;
+    });
+}
+
 void applyPostStandardFilters(AnalysisResult& result, const AnalysisOptions& options) {
     if (!options.severityOverrides.empty()) {
         std::unordered_map<std::string, Severity> overrides;
@@ -1567,6 +1603,7 @@ AnalysisResult Analyzer::analyzeSourceImpl(const core::SourceFile& source,
         if (options_.standardId.empty()) {
             populateGenericVisualSummaries(std::span<const core::SourceFile>(&source, 1), constraintsPtr, result);
         }
+        filterCommentedCodeViolations(result, std::span<const core::SourceFile>(&source, 1));
         applyPostStandardFilters(result, options_);
     }
     std::ranges::sort(result.violations, [](const Violation& a, const Violation& b) {
@@ -1778,6 +1815,7 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
         combined.yosysBackendExecuted = yosysReport.executed;
         combined.yosysBackendStatus = yosysReport.statusMessage;
     }
+    filterCommentedCodeViolations(combined, sources);
     applyPostStandardFilters(combined, options_);
     std::ranges::sort(combined.violations, [](const Violation& a, const Violation& b) {
         return std::tie(a.file, a.line, a.column, a.ruleId) <

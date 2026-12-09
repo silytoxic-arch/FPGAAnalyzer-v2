@@ -1,5 +1,9 @@
 <RCC>
   <qresource prefix="/branding">
     <file alias="app-icon.png">../../assets/branding/hdl-analyzer-icon-1024.png</file>
+    <file alias="tree-closed-light.png">../../assets/branding/tree-closed-light.png</file>
+    <file alias="tree-open-light.png">../../assets/branding/tree-open-light.png</file>
+    <file alias="tree-closed-dark.png">../../assets/branding/tree-closed-dark.png</file>
+    <file alias="tree-open-dark.png">../../assets/branding/tree-open-dark.png</file>
   </qresource>
 </RCC>

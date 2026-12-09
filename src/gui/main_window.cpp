@@ -306,16 +306,6 @@ QString designUnitKindText(parser::DesignUnitKind kind) {
     return QStringLiteral("未知");
 }
 
-QString portDirectionText(parser::PortDirection direction) {
-    switch (direction) {
-    case parser::PortDirection::Input: return QStringLiteral("输入");
-    case parser::PortDirection::Output: return QStringLiteral("输出");
-    case parser::PortDirection::Inout: return QStringLiteral("双向");
-    case parser::PortDirection::Unknown: return QStringLiteral("未知");
-    }
-    return QStringLiteral("未知");
-}
-
 QColor severityColor(analysis::Severity severity) {
     switch (severity) {
     case analysis::Severity::Critical:
@@ -478,6 +468,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     sourceEditor_ = new SourceEditor(this);
     sourceEditor_->setObjectName("sourceEditor");
     sourceEditor_->setReadOnly(true);
+    sourceEditor_->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
     sourceEditor_->setLineWrapMode(QPlainTextEdit::NoWrap);
     sourceEditor_->setPlaceholderText(tr("选择 RTL 源码文件后即可分析；支持多选 Verilog、SystemVerilog 和 VHDL。"));
     sourceEditor_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
@@ -579,6 +570,11 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     designInsightsAction_->setObjectName("designInsightsAction");
     designInsightsAction_->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+D")));
     designInsightsAction_->setEnabled(false);
+    viewMenu->addSeparator();
+    findAction_ = viewMenu->addAction(tr("查找 RTL 关键字…(&F)"));
+    findAction_->setObjectName("findRtlAction");
+    findAction_->setShortcut(QKeySequence::Find);
+    connect(findAction_, &QAction::triggered, this, &MainWindow::showFindDialog);
     auto* helpMenu = menuBar()->addMenu(tr("帮助(&H)"));
     auto* aboutAction = helpMenu->addAction(tr("关于(&B)"));
 
@@ -631,8 +627,11 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     auto* hierarchyCaption = new QLabel(tr("设计层次"), navigation);
     hierarchyCaption->setObjectName("caption");
     projectTree_->setFocusPolicy(Qt::NoFocus);
-    projectTree_->setIndentation(16);
-    projectTree_->setToolTip(tr("双击设计节点打开源文件。"));
+    projectTree_->setIndentation(14);
+    projectTree_->setRootIsDecorated(true);
+    projectTree_->setAnimated(true);
+    projectTree_->setIconSize(QSize(14, 14));
+    projectTree_->setToolTip(tr("展开查看顶层与子模块调用关系，双击节点跳转到对应源码。"));
     nav->addWidget(hierarchyCaption);
     nav->addWidget(projectTree_, 1);
     auto* languageNote = new QLabel(QStringLiteral("Verilog / SystemVerilog / VHDL"), navigation);
@@ -730,9 +729,79 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             auto* editorPanel = panel(tr("源码预览"), sourceEditor_);
             editorPanel->setObjectName("codePanel");
             sourceTitle_ = editorPanel->findChild<QLabel*>();
-            sourceTabs_=new QTabBar(editorPanel);sourceTabs_->setObjectName("sourceTabs");sourceTabs_->setDrawBase(false);sourceTabs_->setExpanding(false);sourceTabs_->setUsesScrollButtons(true);sourceTabs_->setVisible(false);
+            if (auto* epLayout = qobject_cast<QVBoxLayout*>(editorPanel->layout()); epLayout && sourceTitle_) {
+                epLayout->removeWidget(sourceTitle_);
+                auto* headerBar = new QWidget(editorPanel);
+                auto* headerLay = new QHBoxLayout(headerBar);
+                headerLay->setContentsMargins(0, 0, 10, 0);
+                headerLay->setSpacing(6);
+                headerLay->addWidget(sourceTitle_, 1);
+                auto* findBtn = new QPushButton(tr("查找"), headerBar);
+                findBtn->setObjectName("sourceFindButton");
+                findBtn->setToolTip(tr("在当前文件或工程 RTL 中查找关键字 (%1)").arg(QKeySequence(QKeySequence::Find).toString(QKeySequence::NativeText)));
+                findBtn->setFixedHeight(26);
+                findBtn->setCursor(Qt::PointingHandCursor);
+                connect(findBtn, &QPushButton::clicked, this, &MainWindow::showFindDialog);
+                headerLay->addWidget(findBtn);
+                epLayout->insertWidget(0, headerBar);
+            }
+            sourceTabs_=new QTabBar(editorPanel);sourceTabs_->setObjectName("sourceTabs");sourceTabs_->setDrawBase(false);sourceTabs_->setExpanding(false);sourceTabs_->setElideMode(Qt::ElideNone);sourceTabs_->setUsesScrollButtons(true);sourceTabs_->setVisible(false);
             static_cast<QVBoxLayout*>(editorPanel->layout())->insertWidget(1,sourceTabs_);
             connect(sourceTabs_,&QTabBar::currentChanged,this,[this](int tab){if(tab>=0)loadSourceLocation(sourceTabs_->tabData(tab).toString(),1);});
+            connect(sourceEditor_, &QPlainTextEdit::cursorPositionChanged, this, [this] {
+                if (loadedSourcePath_.isEmpty() || !sourceTitle_) return;
+                const int lineNo = sourceEditor_->textCursor().blockNumber() + 1;
+                sourceTitle_->setText(tr("%1 · 第 %2 行").arg(QFileInfo(loadedSourcePath_).fileName()).arg(lineNo));
+                if (!lastResult_ || !problemsTable_) return;
+                const auto target = filesystemPath(loadedSourcePath_).lexically_normal();
+                for (int row = 0; row < problemsTable_->rowCount(); ++row) {
+                    if (problemsTable_->isRowHidden(row)) continue;
+                    const auto* item = problemsTable_->item(row, 0);
+                    if (!item) continue;
+                    const auto idx = static_cast<std::size_t>(item->data(ViolationIndexRole).toULongLong());
+                    if (idx >= lastResult_->violations.size()) continue;
+                    const auto& v = lastResult_->violations[idx];
+                    if (static_cast<int>(v.line) == lineNo && v.file.lexically_normal() == target) {
+                        if (problemsTable_->currentRow() != row) {
+                            const QSignalBlocker block(problemsTable_);
+                            problemsTable_->setCurrentCell(row, 0);
+                            problemsTable_->selectRow(row);
+                            const auto recommendation = v.recommendation.empty()
+                                ? tr("请根据规则要求检查并修正相关 HDL 代码；如果该结构属于明确的设计意图，可在评审后添加局部规则豁免。")
+                                : QString::fromStdString(v.recommendation);
+                            QString contextLine;
+                            if (v.module || v.signal) {
+                                QStringList parts;
+                                if (v.module) parts.push_back(tr("设计单元：%1").arg(QString::fromStdString(*v.module)));
+                                if (v.signal) parts.push_back(tr("信号：%1").arg(QString::fromStdString(*v.signal)));
+                                contextLine = QStringLiteral("\n\n上下文\n") + parts.join(QStringLiteral(" · "));
+                            }
+                            QString exampleBlock;
+                            const auto factLayer = analysis::standardRuleFactLayer(v.ruleId);
+                            const auto [badCode, goodCode] = analysis::findStandardRuleCodeSnippets(v.ruleId);
+                            if (!badCode.empty() && !goodCode.empty()) {
+                                exampleBlock = tr("\n\n正反例参考（检测层次：%1）\n[违规示例]\n%2\n\n[合规示例]\n%3")
+                                    .arg(QString::fromUtf8(factLayer.data(), static_cast<int>(factLayer.size())))
+                                    .arg(QString::fromUtf8(badCode.data(), static_cast<int>(badCode.size())))
+                                    .arg(QString::fromUtf8(goodCode.data(), static_cast<int>(goodCode.size())));
+                            }
+                            violationDetails_->setPlainText(
+                                tr("%1［%2］\n\n%8\n\n分析依据（%10）\n%3\n\n修改建议\n%4%9%11\n\n位置\n%5:%6:%7")
+                                    .arg(QString::fromStdString(analysis::standardRuleDisplayId(v.ruleId)))
+                                    .arg(severityText(v.severity))
+                                    .arg(chineseRuleSummary(v.ruleId))
+                                    .arg(recommendation)
+                                    .arg(displayPath(v.file))
+                                    .arg(v.line).arg(v.column)
+                                    .arg(QString::fromStdString(v.message))
+                                    .arg(contextLine)
+                                    .arg(QString::fromUtf8(factLayer.data(), static_cast<int>(factLayer.size())))
+                                    .arg(exampleBlock));
+                        }
+                        break;
+                    }
+                }
+            });
             auto* editorSplitter = new QSplitter(Qt::Horizontal);
             editorSplitter->setHandleWidth(6);
             editorSplitter->addWidget(editorPanel);
@@ -915,7 +984,10 @@ void MainWindow::applyAppearance(int mode) {
         cell->setForeground(tone);
     }
     for(auto* guide:findChildren<QFrame*>("columnResizeGuide"))guide->setStyleSheet(QStringLiteral("background: %1;").arg(accent.name()));
-    for(auto* combo:findChildren<QComboBox*>())if(auto* choice=dynamic_cast<RuleSetComboBox*>(combo))choice->setDark(dark);
+    for(auto* combo:findChildren<QComboBox*>()) {
+        if(auto* choice=dynamic_cast<RuleSetComboBox*>(combo)) choice->setDark(dark);
+        else if(auto* styled=dynamic_cast<StudioComboBox*>(combo)) styled->setDark(dark);
+    }
     sourceEditor_->viewport()->update();standardSelector_->update();
 }
 
@@ -982,9 +1054,10 @@ void MainWindow::showAnalysisSettings() {
     auto* fsmCol = new QVBoxLayout;
     auto* fsmLabel = new QLabel(tr("FSM 优化目标"));
     fsmLabel->setObjectName("caption");
-    auto* fsmBox = new QComboBox(dialog);
+    const bool settingsDark = palette().color(QPalette::Window).lightness() < 128;
+    auto* fsmBox = new StudioComboBox(formContainer);
     fsmBox->setObjectName("fsmPrioritySelector");
-    polishRoundedComboPopup(fsmBox);
+    fsmBox->setDark(settingsDark);
     fsmBox->addItem(tr("未指定"), static_cast<int>(analysis::FsmOptimizationPriority::Unspecified));
     fsmBox->addItem(tr("面积优先"), static_cast<int>(analysis::FsmOptimizationPriority::Area));
     fsmBox->addItem(tr("速度优先"), static_cast<int>(analysis::FsmOptimizationPriority::Speed));
@@ -997,9 +1070,9 @@ void MainWindow::showAnalysisSettings() {
     auto* techCol = new QVBoxLayout;
     auto* techLabel = new QLabel(tr("FPGA 器件类型"));
     techLabel->setObjectName("caption");
-    auto* techBox = new QComboBox(dialog);
+    auto* techBox = new StudioComboBox(formContainer);
     techBox->setObjectName("fpgaTechSelector");
-    polishRoundedComboPopup(techBox);
+    techBox->setDark(settingsDark);
     techBox->addItem(tr("未指定"), static_cast<int>(analysis::FpgaTechnology::Unspecified));
     techBox->addItem(tr("SRAM"), static_cast<int>(analysis::FpgaTechnology::Sram));
     techBox->addItem(tr("非 SRAM"), static_cast<int>(analysis::FpgaTechnology::NonSram));
@@ -1012,9 +1085,9 @@ void MainWindow::showAnalysisSettings() {
     auto* initCol = new QVBoxLayout;
     auto* initLabel = new QLabel(tr("上电 initial 策略"));
     initLabel->setObjectName("caption");
-    auto* initBox = new QComboBox(dialog);
+    auto* initBox = new StudioComboBox(formContainer);
     initBox->setObjectName("initialBlocksSelector");
-    polishRoundedComboPopup(initBox);
+    initBox->setDark(settingsDark);
     initBox->addItem(tr("未指定"), -1);
     initBox->addItem(tr("接受"), 1);
     initBox->addItem(tr("忽略"), 0);
@@ -1355,105 +1428,258 @@ void MainWindow::populateResult() {
     }
     statisticsTable_->setSortingEnabled(true);
     projectTree_->clear();
-    auto* root = new QTreeWidgetItem(projectTree_, {QFileInfo(projectPath_).fileName(), tr("工程"), projectPath_});
+    const bool isDarkTree = palette().color(QPalette::Window).lightness() < 128;
+    const auto makeNodeIcon = [&](int kind) -> QIcon {
+        constexpr int sz = 14;
+        QPixmap pm(sz * 2, sz * 2);
+        pm.setDevicePixelRatio(2.0);
+        pm.fill(Qt::transparent);
+        QPainter p(&pm);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        if (kind == 0) { // Project / group folder
+            const QColor col(isDarkTree ? "#8E97AA" : "#64748B");
+            p.setPen(QPen(col, 1.3));
+            p.setBrush(QColor(col.red(), col.green(), col.blue(), 42));
+            p.drawRoundedRect(QRectF(1.5, 3.5, 11.0, 8.5), 2.0, 2.0);
+            p.drawLine(QPointF(2.5, 3.5), QPointF(6.2, 3.5));
+        } else if (kind == 1) { // Top-level module (solid accent diamond)
+            const QColor col(isDarkTree ? "#4DA3FF" : "#0071E3");
+            p.setPen(Qt::NoPen);
+            p.setBrush(col);
+            QPolygonF poly;
+            poly << QPointF(7.0, 1.5) << QPointF(12.5, 7.0) << QPointF(7.0, 12.5) << QPointF(1.5, 7.0);
+            p.drawPolygon(poly);
+        } else if (kind == 2) { // Resolved submodule (green rounded square)
+            const QColor col(isDarkTree ? "#32D74B" : "#067647");
+            p.setPen(QPen(col, 1.3));
+            p.setBrush(QColor(col.red(), col.green(), col.blue(), 42));
+            p.drawRoundedRect(QRectF(2.5, 2.5, 9.0, 9.0), 2.2, 2.2);
+        } else if (kind == 3) { // External IP / primitive (purple chip)
+            const QColor col(isDarkTree ? "#A78BFA" : "#7C3AED");
+            p.setPen(QPen(col, 1.3));
+            p.setBrush(QColor(col.red(), col.green(), col.blue(), 36));
+            p.drawRoundedRect(QRectF(3.0, 3.0, 8.0, 8.0), 1.8, 1.8);
+            p.drawLine(QPointF(5.0, 1.2), QPointF(5.0, 2.8));
+            p.drawLine(QPointF(9.0, 1.2), QPointF(9.0, 2.8));
+            p.drawLine(QPointF(5.0, 11.2), QPointF(5.0, 12.8));
+            p.drawLine(QPointF(9.0, 11.2), QPointF(9.0, 12.8));
+        } else { // Unresolved / cycle (amber dot)
+            const QColor col(isDarkTree ? "#FBBF24" : "#D97706");
+            p.setPen(Qt::NoPen);
+            p.setBrush(col);
+            p.drawEllipse(QRectF(3.2, 3.2, 7.6, 7.6));
+        }
+        return QIcon(pm);
+    };
+    const QIcon folderIcon = makeNodeIcon(0);
+    const QIcon topIcon = makeNodeIcon(1);
+    const QIcon subIcon = makeNodeIcon(2);
+    const QIcon ipIcon = makeNodeIcon(3);
+    const QIcon warnIcon = makeNodeIcon(4);
+
+    auto* root = new QTreeWidgetItem(projectTree_, {
+        tr("%1（%2 个模块）").arg(QFileInfo(projectPath_).fileName())
+            .arg(static_cast<qulonglong>(lastResult_->structure.size())),
+        tr("工程"), projectPath_});
+    root->setIcon(0, folderIcon);
     root->setExpanded(true);
+    {
+        auto f = root->font(0);
+        f.setBold(true);
+        root->setFont(0, f);
+    }
+
+    // Index all design units for fast parent -> child instantiation lookup.
+    std::map<std::string, const parser::DesignUnitInfo*> exactUnits;
+    std::map<std::string, const parser::DesignUnitInfo*> lowerUnits;
+    auto toLowerAscii = [](const std::string& s) {
+        std::string out = s;
+        for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return out;
+    };
     for (const auto& unit : lastResult_->structure) {
-        const auto file = displayPath(unit.location.file);
-        auto* item = new QTreeWidgetItem(root, {
-            QString::fromStdString(unit.name),
-            designUnitKindText(unit.kind),
-            tr("%1:%2").arg(file).arg(unit.location.line)});
-        item->setData(0, FilePathRole, file);
-        item->setData(0, LineRole, static_cast<qulonglong>(unit.location.line));
-        if (unit.topLevel) {
-            auto font = item->font(0);
-            font.setBold(true);
-            item->setFont(0, font);
-            item->setToolTip(0, tr("顶层设计单元"));
+        exactUnits.try_emplace(unit.name, &unit);
+        lowerUnits.try_emplace(toLowerAscii(unit.name), &unit);
+    }
+    const auto resolveUnit = [&](const std::string& target, parser::DesignUnitKind parentKind)
+        -> const parser::DesignUnitInfo* {
+        if (parentKind != parser::DesignUnitKind::VhdlEntity) {
+            if (const auto it = exactUnits.find(target); it != exactUnits.end()) return it->second;
         }
-        for (const auto& parameter : unit.parameters) {
-            const auto parameterFile = displayPath(parameter.location.file);
-            auto* child = new QTreeWidgetItem(item, {
-                tr("参数：%1").arg(QString::fromStdString(parameter.name)),
-                parameter.hasDefault ? tr("有默认值") : tr("必需参数"),
-                tr("%1:%2").arg(parameterFile).arg(parameter.location.line)});
-            child->setData(0, FilePathRole, parameterFile);
-            child->setData(0, LineRole, static_cast<qulonglong>(parameter.location.line));
-        }
-        for (const auto& port : unit.ports) {
-            const auto portFile = displayPath(port.location.file);
-            auto portDetails = portDirectionText(port.direction);
-            if (port.hasDefault) portDetails += tr("；有默认值");
-            auto* child = new QTreeWidgetItem(item, {
-                tr("端口：%1").arg(QString::fromStdString(port.name)),
-                portDetails,
-                tr("%1:%2").arg(portFile).arg(port.location.line)});
-            child->setData(0, FilePathRole, portFile);
-            child->setData(0, LineRole, static_cast<qulonglong>(port.location.line));
-        }
-        for (const auto& clock : unit.clocks) {
-            const auto clockFile = displayPath(clock.location.file);
-            auto* child = new QTreeWidgetItem(item, {
-                tr("时钟：%1").arg(QString::fromStdString(clock.signal)),
-                clock.risingEdge ? tr("上升沿") : tr("下降沿"),
-                tr("%1:%2").arg(clockFile).arg(clock.location.line)});
-            child->setData(0, FilePathRole, clockFile);
-            child->setData(0, LineRole, static_cast<qulonglong>(clock.location.line));
-        }
-        for (const auto& reset : unit.resets) {
-            const auto resetFile = displayPath(reset.location.file);
-            auto* child = new QTreeWidgetItem(item, {
-                tr("复位：%1").arg(QString::fromStdString(reset.signal)),
-                tr("%1, %2").arg(
-                    reset.synchronousObserved && reset.asynchronousObserved ? tr("同步/异步混用") :
-                        reset.asynchronous ? tr("异步") : tr("同步"),
-                    reset.activeHighObserved && reset.activeLowObserved ? tr("有效极性混用") :
-                        reset.activeHigh ? tr("高有效") : tr("低有效")),
-                tr("%1:%2").arg(resetFile).arg(reset.location.line)});
-            child->setData(0, FilePathRole, resetFile);
-            child->setData(0, LineRole, static_cast<qulonglong>(reset.location.line));
-        }
-        for (const auto& process : unit.sequentialProcesses) {
-            const auto processFile = displayPath(process.location.file);
-            auto* child = new QTreeWidgetItem(item, {
-                tr("时序过程：%1").arg(QString::fromStdString(process.clock)),
-                tr("%1；读取 %2，写入 %3，复位 %4，时钟事件 %5")
-                    .arg(process.risingEdge ? tr("上升沿") : tr("下降沿"))
-                    .arg(static_cast<qulonglong>(process.reads.size()))
-                    .arg(static_cast<qulonglong>(process.writes.size()))
-                    .arg(static_cast<qulonglong>(process.resets.size()))
-                    .arg(static_cast<qulonglong>(process.clockEvents.size())),
-                tr("%1:%2").arg(processFile).arg(process.location.line)});
-            child->setData(0, FilePathRole, processFile);
-            child->setData(0, LineRole, static_cast<qulonglong>(process.location.line));
-        }
+        if (const auto it = lowerUnits.find(toLowerAscii(target)); it != lowerUnits.end()) return it->second;
+        return nullptr;
+    };
+
+    std::set<const parser::DesignUnitInfo*> placedUnits;
+    auto populateUnitChildren = [&](auto&& self, QTreeWidgetItem* parentItem,
+                                    const parser::DesignUnitInfo& unit,
+                                    std::set<std::string>& ancestorStack, int depth) -> void {
         for (const auto& instance : unit.instances) {
             const auto instanceFile = displayPath(instance.location.file);
-            const auto state = instance.external ? tr("外部单元") :
-                               instance.resolved ? tr("已解析") : tr("未解析");
-            const auto style = instance.hasNamedConnections && instance.hasPositionalConnections ?
-                                   tr("混合") : instance.hasNamedConnections ? tr("命名连接") :
-                                   instance.hasPositionalConnections ? tr("位置连接") : tr("无连接");
-            auto connectionDetails = instance.hasWildcardConnection ?
-                tr("%1；通配连接").arg(style) : style;
-            if (instance.invalidPortAssociationOrder) connectionDetails += tr("；顺序无效");
-            auto parameterStyle =
-                instance.hasNamedParameterOverrides && instance.hasPositionalParameterOverrides ?
-                    tr("混合") : instance.hasNamedParameterOverrides ? tr("命名覆盖") :
-                    instance.hasPositionalParameterOverrides ? tr("位置覆盖") : tr("无覆盖");
-            if (instance.invalidParameterAssociationOrder) parameterStyle += tr("；顺序无效");
-            auto* child = new QTreeWidgetItem(item, {
-                tr("%1 → %2").arg(QString::fromStdString(instance.name),
-                                  QString::fromStdString(instance.target)),
-                tr("%1；参数覆盖 %2（%3）；端口连接 %4（%5）")
-                    .arg(state)
-                    .arg(static_cast<qulonglong>(instance.parameterOverrideCount))
-                    .arg(parameterStyle)
-                    .arg(static_cast<qulonglong>(instance.portConnectionCount))
-                    .arg(connectionDetails),
-                tr("%1:%2").arg(instanceFile).arg(instance.location.line)});
-            child->setData(0, FilePathRole, instanceFile);
-            child->setData(0, LineRole, static_cast<qulonglong>(instance.location.line));
+            const auto instName = QString::fromStdString(instance.name);
+            const auto targetName = QString::fromStdString(instance.target);
+            const auto* targetUnit = (!instance.external && instance.resolved)
+                ? resolveUnit(instance.target, unit.kind)
+                : nullptr;
+            const std::string targetKey = toLowerAscii(instance.target);
+
+            if (targetUnit && !ancestorStack.contains(targetKey) && depth < 12) {
+                placedUnits.insert(targetUnit);
+                const auto targetFile = displayPath(targetUnit->location.file);
+                const auto label = tr("%1 : %2").arg(instName, targetName);
+                auto* child = new QTreeWidgetItem(parentItem, {
+                    label, designUnitKindText(targetUnit->kind),
+                    tr("%1:%2").arg(targetFile).arg(targetUnit->location.line)});
+                child->setIcon(0, subIcon);
+                child->setData(0, FilePathRole, targetFile);
+                child->setData(0, LineRole, static_cast<qulonglong>(targetUnit->location.line));
+                child->setToolTip(0, tr("子模块：%1（实例名：%2）\n调用位置：%3:%4\n定义位置：%5:%6\n端口 %7 · 时钟 %8 · 复位 %9 · 子实例 %10")
+                    .arg(targetName, instName, QFileInfo(instanceFile).fileName())
+                    .arg(instance.location.line)
+                    .arg(QFileInfo(targetFile).fileName())
+                    .arg(targetUnit->location.line)
+                    .arg(static_cast<qulonglong>(targetUnit->ports.size()))
+                    .arg(static_cast<qulonglong>(targetUnit->clocks.size()))
+                    .arg(static_cast<qulonglong>(targetUnit->resets.size()))
+                    .arg(static_cast<qulonglong>(targetUnit->instances.size())));
+                ancestorStack.insert(targetKey);
+                self(self, child, *targetUnit, ancestorStack, depth + 1);
+                ancestorStack.erase(targetKey);
+                if (depth < 2 && child->childCount() > 0) {
+                    child->setExpanded(true);
+                }
+            } else if (targetUnit && ancestorStack.contains(targetKey)) {
+                auto* child = new QTreeWidgetItem(parentItem, {
+                    tr("%1 : %2 [循环]").arg(instName, targetName),
+                    tr("循环引用"),
+                    tr("%1:%2").arg(instanceFile).arg(instance.location.line)});
+                child->setIcon(0, warnIcon);
+                child->setForeground(0, QColor(isDarkTree ? "#FBBF24" : "#B54708"));
+                child->setData(0, FilePathRole, instanceFile);
+                child->setData(0, LineRole, static_cast<qulonglong>(instance.location.line));
+                child->setToolTip(0, tr("检测到递归/循环实例化：%1 → %2（%3:%4）")
+                    .arg(instName, targetName, QFileInfo(instanceFile).fileName()).arg(instance.location.line));
+            } else if (instance.external) {
+                auto* child = new QTreeWidgetItem(parentItem, {
+                    tr("%1 : %2 [IP]").arg(instName, targetName),
+                    tr("外部单元 / 原语"),
+                    tr("%1:%2").arg(instanceFile).arg(instance.location.line)});
+                child->setIcon(0, ipIcon);
+                child->setForeground(0, QColor(isDarkTree ? "#97A0B3" : "#5E6574"));
+                auto f = child->font(0);
+                f.setItalic(true);
+                child->setFont(0, f);
+                child->setData(0, FilePathRole, instanceFile);
+                child->setData(0, LineRole, static_cast<qulonglong>(instance.location.line));
+                child->setToolTip(0, tr("外部黑盒 IP / 器件原语：%1（实例名：%2）\n调用位置：%3:%4")
+                    .arg(targetName, instName, QFileInfo(instanceFile).fileName()).arg(instance.location.line));
+            } else {
+                auto* child = new QTreeWidgetItem(parentItem, {
+                    tr("%1 : %2 [未解析]").arg(instName, targetName),
+                    tr("未解析子模块"),
+                    tr("%1:%2").arg(instanceFile).arg(instance.location.line)});
+                child->setIcon(0, warnIcon);
+                child->setForeground(0, QColor(isDarkTree ? "#FBBF24" : "#B54708"));
+                child->setData(0, FilePathRole, instanceFile);
+                child->setData(0, LineRole, static_cast<qulonglong>(instance.location.line));
+                child->setToolTip(0, tr("未解析子模块：%1（实例名：%2，未在当前源码中找到定义）\n调用位置：%3:%4")
+                    .arg(targetName, instName, QFileInfo(instanceFile).fileName()).arg(instance.location.line));
+            }
+        }
+    };
+
+    std::vector<const parser::DesignUnitInfo*> hierarchyTops;
+    std::vector<const parser::DesignUnitInfo*> standaloneTops;
+    for (const auto& unit : lastResult_->structure) {
+        if (!unit.topLevel) continue;
+        if (!unit.instances.empty()) hierarchyTops.push_back(&unit);
+        else standaloneTops.push_back(&unit);
+    }
+    std::ranges::sort(hierarchyTops, [](const auto* a, const auto* b) {
+        if (a->instances.size() != b->instances.size()) return a->instances.size() > b->instances.size();
+        return a->name < b->name;
+    });
+    std::ranges::sort(standaloneTops, [](const auto* a, const auto* b) { return a->name < b->name; });
+
+    const auto addTopNode = [&](QTreeWidgetItem* parent, const parser::DesignUnitInfo& unit, bool expand) {
+        placedUnits.insert(&unit);
+        const auto file = displayPath(unit.location.file);
+        auto* item = new QTreeWidgetItem(parent, {
+            tr("%1  [顶层]").arg(QString::fromStdString(unit.name)),
+            designUnitKindText(unit.kind),
+            tr("%1:%2").arg(file).arg(unit.location.line)});
+        item->setIcon(0, topIcon);
+        auto font = item->font(0);
+        font.setBold(true);
+        item->setFont(0, font);
+        item->setForeground(0, QColor(isDarkTree ? "#4DA3FF" : "#0071E3"));
+        item->setData(0, FilePathRole, file);
+        item->setData(0, LineRole, static_cast<qulonglong>(unit.location.line));
+        item->setToolTip(0, tr("顶层设计单元：%1（%2）\n源文件：%3:%4\n端口 %5 · 时钟 %6 · 复位 %7 · 直接调用子实例 %8")
+            .arg(QString::fromStdString(unit.name), designUnitKindText(unit.kind),
+                 QFileInfo(file).fileName())
+            .arg(unit.location.line)
+            .arg(static_cast<qulonglong>(unit.ports.size()))
+            .arg(static_cast<qulonglong>(unit.clocks.size()))
+            .arg(static_cast<qulonglong>(unit.resets.size()))
+            .arg(static_cast<qulonglong>(unit.instances.size())));
+        std::set<std::string> stack{toLowerAscii(unit.name)};
+        populateUnitChildren(populateUnitChildren, item, unit, stack, 0);
+        if (expand && item->childCount() > 0) item->setExpanded(true);
+    };
+
+    for (const auto* unit : hierarchyTops) {
+        addTopNode(root, *unit, true);
+    }
+    if (hierarchyTops.empty()) {
+        // Flat workspace with no instantiations: show all top-level modules directly.
+        for (const auto* unit : standaloneTops) addTopNode(root, *unit, false);
+    } else if (!standaloneTops.empty()) {
+        auto* group = new QTreeWidgetItem(root, {
+            tr("独立模块（%1）").arg(static_cast<qulonglong>(standaloneTops.size())),
+            tr("分组"), {}});
+        group->setIcon(0, folderIcon);
+        group->setForeground(0, QColor(isDarkTree ? "#97A0B3" : "#5E6574"));
+        group->setToolTip(0, tr("未被其他模块调用且未调用子模块的独立设计单元"));
+        for (const auto* unit : standaloneTops) {
+            placedUnits.insert(unit);
+            const auto file = displayPath(unit->location.file);
+            auto* item = new QTreeWidgetItem(group, {
+                QString::fromStdString(unit->name),
+                designUnitKindText(unit->kind),
+                tr("%1:%2").arg(file).arg(unit->location.line)});
+            item->setIcon(0, subIcon);
+            item->setData(0, FilePathRole, file);
+            item->setData(0, LineRole, static_cast<qulonglong>(unit->location.line));
+            item->setToolTip(0, tr("独立模块：%1（%2）\n源文件：%3:%4")
+                .arg(QString::fromStdString(unit->name), designUnitKindText(unit->kind),
+                     QFileInfo(file).fileName()).arg(unit->location.line));
+        }
+        group->setExpanded(false);
+    }
+
+    // Fallback for any disconnected cyclic modules not reachable from a top-level root.
+    std::vector<const parser::DesignUnitInfo*> unplaced;
+    for (const auto& unit : lastResult_->structure) {
+        if (!placedUnits.contains(&unit)) unplaced.push_back(&unit);
+    }
+    if (!unplaced.empty()) {
+        auto* otherGroup = new QTreeWidgetItem(root, {
+            tr("其他模块（%1）").arg(static_cast<qulonglong>(unplaced.size())),
+            tr("分组"), {}});
+        otherGroup->setIcon(0, folderIcon);
+        otherGroup->setForeground(0, QColor(isDarkTree ? "#97A0B3" : "#5E6574"));
+        for (const auto* unit : unplaced) {
+            const auto file = displayPath(unit->location.file);
+            auto* item = new QTreeWidgetItem(otherGroup, {
+                QString::fromStdString(unit->name),
+                designUnitKindText(unit->kind),
+                tr("%1:%2").arg(file).arg(unit->location.line)});
+            item->setIcon(0, subIcon);
+            item->setData(0, FilePathRole, file);
+            item->setData(0, LineRole, static_cast<qulonglong>(unit->location.line));
+            std::set<std::string> stack{toLowerAscii(unit->name)};
+            populateUnitChildren(populateUnitChildren, item, *unit, stack, 1);
         }
     }
 
@@ -1794,6 +2020,229 @@ void MainWindow::showViolation(int row) {
             .arg(QString::fromUtf8(factLayer.data(), static_cast<int>(factLayer.size())))
             .arg(exampleBlock));
     if(!violation.file.empty())loadSourceLocation(displayPath(violation.file), static_cast<int>(violation.line));
+}
+
+void MainWindow::showFindDialog() {
+    auto* existing = static_cast<RtlSearchDialog*>(findChild<QDialog*>("rtlSearchDialog"));
+    QString initial;
+    if (sourceEditor_) {
+        const auto selected = sourceEditor_->textCursor().selectedText();
+        if (!selected.isEmpty() && !selected.contains(QChar(0x2029)) && selected.size() <= 120) {
+            initial = selected;
+        }
+    }
+    if (existing) {
+        if (!initial.isEmpty()) existing->setInitialQuery(initial);
+        else existing->focusQueryInput();
+        existing->show();
+        existing->raise();
+        existing->activateWindow();
+        return;
+    }
+
+    auto readSourceText = [this](const QString& filePath) -> QString {
+        if (filePath == loadedSourcePath_ && sourceEditor_) {
+            return sourceEditor_->toPlainText();
+        }
+        if (lastResult_) {
+            const auto target = filesystemPath(filePath).lexically_normal();
+            for (const auto& snapshot : lastResult_->sourceSnapshots) {
+                if (snapshot.path().lexically_normal() == target) {
+                    const auto decoded = report::decodeSourceToUtf8(snapshot.content());
+                    return QString::fromUtf8(decoded.data(), static_cast<int>(decoded.size()));
+                }
+            }
+        }
+        QFile f(filePath);
+        if (!f.open(QIODevice::ReadOnly)) return {};
+        const auto bytes = f.readAll();
+        const auto decoded = report::decodeSourceToUtf8(
+            std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())));
+        return QString::fromUtf8(decoded.data(), static_cast<int>(decoded.size()));
+    };
+
+    auto scanTextMatches = [](const QString& filePath, const QString& text, const QString& query,
+                              bool wholeWord, bool matchCase) -> QList<RtlSearchHit> {
+        QList<RtlSearchHit> hits;
+        if (query.isEmpty() || text.isEmpty()) return hits;
+        const auto isWordChar = [](QChar ch) {
+            return ch.isLetterOrNumber() || ch == QLatin1Char('_');
+        };
+        const Qt::CaseSensitivity cs = matchCase ? Qt::CaseSensitive : Qt::CaseInsensitive;
+        const QString fileName = QFileInfo(filePath).fileName();
+        const auto lines = text.split(QLatin1Char('\n'));
+        int runningOffset = 0;
+        for (int lineIdx = 0; lineIdx < lines.size(); ++lineIdx) {
+            const QString& lineText = lines[lineIdx];
+            int pos = 0;
+            while (pos <= lineText.size() - query.size()) {
+                const int found = lineText.indexOf(query, pos, cs);
+                if (found < 0) break;
+                bool ok = true;
+                if (wholeWord) {
+                    const bool leftOk = found == 0 || !isWordChar(lineText.at(found - 1));
+                    const int after = found + query.size();
+                    const bool rightOk = after >= lineText.size() || !isWordChar(lineText.at(after));
+                    ok = leftOk && rightOk;
+                }
+                if (ok) {
+                    RtlSearchHit hit;
+                    hit.filePath = filePath;
+                    hit.fileName = fileName;
+                    hit.line = lineIdx + 1;
+                    hit.column = found + 1;
+                    hit.charOffset = runningOffset + found;
+                    hit.length = static_cast<int>(query.size());
+                    hit.lineText = lineText;
+                    hits.push_back(std::move(hit));
+                    if (hits.size() >= 5000) return hits;
+                }
+                pos = found + std::max<int>(1, static_cast<int>(query.size()));
+            }
+            runningOffset += static_cast<int>(lineText.size()) + 1;
+        }
+        return hits;
+    };
+
+    RtlSearchCallbacks cb;
+    cb.findStep = [this](const QString& query, bool backward, bool wholeWord,
+                         bool matchCase, bool wrap) -> std::pair<int, int> {
+        if (!sourceEditor_ || query.isEmpty()) return {0, 0};
+        QTextDocument* doc = sourceEditor_->document();
+        QTextDocument::FindFlags baseFlags;
+        if (matchCase) baseFlags |= QTextDocument::FindCaseSensitively;
+        if (wholeWord) baseFlags |= QTextDocument::FindWholeWords;
+
+        // Gather all match spans in document for accurate "i / total" display.
+        QList<std::pair<int, int>> allMatches;
+        QTextCursor scan(doc);
+        while (true) {
+            scan = doc->find(query, scan, baseFlags);
+            if (scan.isNull()) break;
+            allMatches.push_back({scan.selectionStart(), scan.selectionEnd()});
+            if (allMatches.size() >= 5000) break;
+        }
+        if (allMatches.isEmpty()) {
+            static_cast<SourceEditor*>(sourceEditor_)->setSearchHighlight(query, matchCase, wholeWord, -1, 0);
+            return {0, 0};
+        }
+
+        QTextDocument::FindFlags stepFlags = baseFlags;
+        if (backward) stepFlags |= QTextDocument::FindBackward;
+        QTextCursor cur = sourceEditor_->textCursor();
+        QTextCursor found = doc->find(query, cur, stepFlags);
+        if (found.isNull() && wrap) {
+            QTextCursor edge(doc);
+            edge.movePosition(backward ? QTextCursor::End : QTextCursor::Start);
+            found = doc->find(query, edge, stepFlags);
+        }
+        if (found.isNull()) {
+            static_cast<SourceEditor*>(sourceEditor_)->setSearchHighlight(query, matchCase, wholeWord, -1, 0);
+            return {0, static_cast<int>(allMatches.size())};
+        }
+        sourceEditor_->setTextCursor(found);
+        sourceEditor_->centerCursor();
+        const int matchStart = found.selectionStart();
+        const int matchLen = found.selectionEnd() - found.selectionStart();
+        static_cast<SourceEditor*>(sourceEditor_)->setSearchHighlight(
+            query, matchCase, wholeWord, matchStart, matchLen);
+        int ordinal = 1;
+        for (int i = 0; i < allMatches.size(); ++i) {
+            if (allMatches[i].first == matchStart) { ordinal = i + 1; break; }
+        }
+        return {ordinal, static_cast<int>(allMatches.size())};
+    };
+
+    cb.countCurrent = [this, scanTextMatches](const QString& query, bool wholeWord, bool matchCase) -> int {
+        if (!sourceEditor_ || query.isEmpty()) return 0;
+        return static_cast<int>(scanTextMatches(loadedSourcePath_, sourceEditor_->toPlainText(),
+                                                query, wholeWord, matchCase).size());
+    };
+
+    cb.findInCurrent = [this, scanTextMatches](const QString& query, bool wholeWord, bool matchCase) {
+        if (!sourceEditor_ || query.isEmpty()) return QList<RtlSearchHit>{};
+        return scanTextMatches(loadedSourcePath_, sourceEditor_->toPlainText(), query, wholeWord, matchCase);
+    };
+
+    cb.findInOpenFiles = [this, readSourceText, scanTextMatches](const QString& query, bool wholeWord, bool matchCase) {
+        QList<RtlSearchHit> out;
+        if (query.isEmpty()) return out;
+        QStringList files;
+        if (sourceTabs_) {
+            for (int i = 0; i < sourceTabs_->count(); ++i) {
+                const auto p = sourceTabs_->tabData(i).toString();
+                if (!p.isEmpty() && !files.contains(p)) files.push_back(p);
+            }
+        }
+        if (files.isEmpty() && !loadedSourcePath_.isEmpty()) files.push_back(loadedSourcePath_);
+        for (const auto& f : files) {
+            out.append(scanTextMatches(f, readSourceText(f), query, wholeWord, matchCase));
+            if (out.size() >= 5000) break;
+        }
+        return out;
+    };
+
+    cb.findInProject = [this, readSourceText, scanTextMatches](const QString& query, bool wholeWord, bool matchCase) {
+        QList<RtlSearchHit> out;
+        if (query.isEmpty()) return out;
+        QStringList files;
+        if (lastResult_) {
+            for (const auto& f : lastResult_->lineStatistics.files) {
+                const auto p = displayPath(f.file);
+                if (!p.isEmpty() && !files.contains(p)) files.push_back(p);
+            }
+        }
+        for (const auto& p : sourcePaths_) {
+            if (!p.isEmpty() && !files.contains(p)) files.push_back(p);
+        }
+        if (files.isEmpty() && !loadedSourcePath_.isEmpty()) files.push_back(loadedSourcePath_);
+        for (const auto& f : files) {
+            out.append(scanTextMatches(f, readSourceText(f), query, wholeWord, matchCase));
+            if (out.size() >= 5000) break;
+        }
+        return out;
+    };
+
+    cb.jumpToHit = [this](const RtlSearchHit& hit, const QString& query, bool wholeWord, bool matchCase) {
+        if (!hit.filePath.isEmpty()) {
+            loadSourceLocation(hit.filePath, hit.line);
+        }
+        if (!sourceEditor_) return;
+        const auto block = sourceEditor_->document()->findBlockByLineNumber(std::max(0, hit.line - 1));
+        if (block.isValid()) {
+            const int start = block.position() + std::max(0, hit.column - 1);
+            const int len = std::max(0, hit.length);
+            QTextCursor cursor(sourceEditor_->document());
+            cursor.setPosition(start);
+            cursor.setPosition(start + len, QTextCursor::KeepAnchor);
+            sourceEditor_->setTextCursor(cursor);
+            sourceEditor_->centerCursor();
+            static_cast<SourceEditor*>(sourceEditor_)->setSearchHighlight(
+                query, matchCase, wholeWord, start, len);
+        }
+    };
+
+    cb.liveHighlight = [this](const QString& query, bool wholeWord, bool matchCase) {
+        if (!sourceEditor_) return;
+        if (query.isEmpty()) {
+            static_cast<SourceEditor*>(sourceEditor_)->clearSearchHighlight();
+        } else {
+            static_cast<SourceEditor*>(sourceEditor_)->setSearchHighlight(
+                query, matchCase, wholeWord, -1, 0);
+        }
+    };
+
+    cb.onClosed = [this] {
+        if (sourceEditor_) {
+            static_cast<SourceEditor*>(sourceEditor_)->clearSearchHighlight();
+        }
+    };
+
+    auto* dialog = new RtlSearchDialog(std::move(cb), this);
+    dialog->setInitialQuery(initial);
+    dialog->show();
+    dialog->raise();
+    dialog->activateWindow();
 }
 
 void MainWindow::openTreeLocation(QTreeWidgetItem* item) {

@@ -9,6 +9,7 @@
 #include <QString>
 #include <QWidget>
 
+#include <array>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -17,10 +18,12 @@
 
 class QComboBox;
 class QCheckBox;
+class QFrame;
 class QLabel;
 class QLineEdit;
 class QMouseEvent;
 class QPlainTextEdit;
+class QPushButton;
 class QSvgRenderer;
 class QTableWidget;
 class QTreeWidget;
@@ -140,6 +143,63 @@ public:
     using JumpCallback = std::function<void(const QString& file, int line)>;
     ReportCompareDialog(const analysis::ReportComparison& comparison,
                         JumpCallback onJump, QWidget* parent = nullptr);
+};
+
+struct RtlSearchHit {
+    QString filePath;
+    QString fileName;
+    int line{1};
+    int column{1};
+    int charOffset{0};
+    int length{0};
+    QString lineText;
+};
+
+struct RtlSearchCallbacks {
+    // Returns {1-based current match index (0 if not found), total matches in current file}.
+    std::function<std::pair<int, int>(const QString& query, bool backward,
+                                      bool wholeWord, bool matchCase, bool wrap)> findStep;
+    std::function<int(const QString& query, bool wholeWord, bool matchCase)> countCurrent;
+    std::function<QList<RtlSearchHit>(const QString& query, bool wholeWord, bool matchCase)> findInCurrent;
+    std::function<QList<RtlSearchHit>(const QString& query, bool wholeWord, bool matchCase)> findInOpenFiles;
+    std::function<QList<RtlSearchHit>(const QString& query, bool wholeWord, bool matchCase)> findInProject;
+    std::function<void(const RtlSearchHit& hit, const QString& query,
+                       bool wholeWord, bool matchCase)> jumpToHit;
+    std::function<void(const QString& query, bool wholeWord, bool matchCase)> liveHighlight;
+    std::function<void()> onClosed;
+};
+
+// Non-modal RTL Keyword Find dialog matching the application's studio aesthetic.
+class RtlSearchDialog final : public QDialog {
+public:
+    RtlSearchDialog(RtlSearchCallbacks callbacks, QWidget* parent = nullptr);
+    void setInitialQuery(const QString& query);
+    void focusQueryInput();
+
+protected:
+    void closeEvent(QCloseEvent* event) override;
+
+private:
+    void recordHistory(const QString& query);
+    void showResults(const QString& scopeLabel, const QString& query, const QList<RtlSearchHit>& hits);
+    void runScopeSearch();
+    void updateLiveCounter();
+
+    RtlSearchCallbacks callbacks_;
+    int searchScope_{0}; // 0=当前文件, 1=已打开文件, 2=整个工程
+    QLineEdit* queryEdit_{nullptr};
+    QPushButton* historyBtn_{nullptr};
+    QPushButton* matchCaseChip_{nullptr};
+    QPushButton* wholeWordChip_{nullptr};
+    QPushButton* wrapChip_{nullptr};
+    std::array<QPushButton*, 3> scopeButtons_{};
+    QLabel* matchBadge_{nullptr};
+    QLabel* statusLabel_{nullptr};
+    QFrame* resultsPanel_{nullptr};
+    QLabel* resultsTitle_{nullptr};
+    QTableWidget* resultsTable_{nullptr};
+    QStringList history_;
+    QList<RtlSearchHit> lastHits_;
 };
 
 } // namespace fpga::gui

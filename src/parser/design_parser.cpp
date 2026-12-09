@@ -117,7 +117,7 @@ std::vector<Token> lex(const core::SourceFile& source) {
             while (i < text.size() && text[i] != '\n') advance(text[i], i, line, column);
             continue;
         }
-        if (!vhdl && i + 1 < text.size() && text[i] == '/' && text[i + 1] == '*') {
+        if (i + 1 < text.size() && text[i] == '/' && text[i + 1] == '*') {
             advance(text[i], i, line, column);
             advance(text[i], i, line, column);
             while (i < text.size()) {
@@ -281,7 +281,7 @@ std::vector<SyntaxIssue> checkLexicalBalance(const core::SourceFile& source) {
             ++i;
             continue;
         }
-        if (!vhdl && character == '/' && next == '*') {
+        if (character == '/' && next == '*') {
             constructStart = currentLocation(i);
             blockComment = true;
             advance(character);

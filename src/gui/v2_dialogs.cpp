@@ -7,13 +7,16 @@
 #include "core/platform_path.h"
 #include "report/report_writer.h"
 
+#include <QButtonGroup>
 #include <QCheckBox>
+#include <QCloseEvent>
 #include <QColor>
 #include <QComboBox>
 #include <QDate>
 #include <QFileDialog>
 #include <QFontDatabase>
 #include <QFormLayout>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QImage>
@@ -27,6 +30,7 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSaveFile>
+#include <QSet>
 #include <QSplitter>
 #include <QSvgRenderer>
 #include <QSyntaxHighlighter>
@@ -318,9 +322,10 @@ DesignInsightsDialog::DesignInsightsDialog(const analysis::AnalysisResult& resul
     auto* fsmLayout = new QVBoxLayout(fsmPage);
     auto* fsmTop = new QHBoxLayout;
     fsmTop->addWidget(new QLabel(QStringLiteral("选择状态机："), fsmPage));
-    fsmSelector_ = new QComboBox(fsmPage);
-    fsmSelector_->setObjectName("fsmSelectorCombo");
-    polishRoundedComboPopup(fsmSelector_);
+    auto* fsmSelector = new StudioComboBox(fsmPage);
+    fsmSelector->setObjectName("fsmSelectorCombo");
+    fsmSelector->setDark(dark);
+    fsmSelector_ = fsmSelector;
     for (const auto& f : fsms_) {
         fsmSelector_->addItem(QStringLiteral("%1 :: %2 (%3 态)")
             .arg(qstr(f.moduleName), qstr(f.stateSignal)).arg(f.states.size()));
@@ -693,17 +698,21 @@ RuleTreeDialog::RuleTreeDialog(const QString& standardId,
     ruleTree_->setFocusPolicy(Qt::NoFocus);
     ruleTree_->setStyleSheet(isDarkDialog
         ? QStringLiteral(
-            "QTreeWidget#ruleTreeWidget { outline: 0; }"
+            "QTreeWidget#ruleTreeWidget { outline: 0; show-decoration-selected: 0; }"
             "QTreeWidget#ruleTreeWidget::item { min-height: 36px; padding-top: 0px; padding-bottom: 0px; border: none; outline: none; }"
             "QTreeWidget#ruleTreeWidget::item:selected { background: #1c3554; color: #f1f5f9; border: none; outline: none; }"
-            "QTreeWidget#ruleTreeWidget::branch { background: transparent; border: none; }"
-            "QTreeWidget#ruleTreeWidget::branch:selected { background: transparent; border: none; }")
+            "QTreeWidget#ruleTreeWidget::branch { background: transparent; border: none; image: none; }"
+            "QTreeWidget#ruleTreeWidget::branch:hover, QTreeWidget#ruleTreeWidget::branch:selected, QTreeWidget#ruleTreeWidget::branch:selected:active, QTreeWidget#ruleTreeWidget::branch:selected:!active { background: transparent; border: none; }"
+            "QTreeWidget#ruleTreeWidget::branch:has-children:!has-siblings:closed, QTreeWidget#ruleTreeWidget::branch:closed:has-children:has-siblings { background: transparent; border: none; image: url(:/branding/tree-closed-dark.png); }"
+            "QTreeWidget#ruleTreeWidget::branch:open:has-children:!has-siblings, QTreeWidget#ruleTreeWidget::branch:open:has-children:has-siblings { background: transparent; border: none; image: url(:/branding/tree-open-dark.png); }")
         : QStringLiteral(
-            "QTreeWidget#ruleTreeWidget { outline: 0; }"
+            "QTreeWidget#ruleTreeWidget { outline: 0; show-decoration-selected: 0; }"
             "QTreeWidget#ruleTreeWidget::item { min-height: 36px; padding-top: 0px; padding-bottom: 0px; border: none; outline: none; }"
             "QTreeWidget#ruleTreeWidget::item:selected { background: #e8f1ff; color: #1d4ed8; border: none; outline: none; }"
-            "QTreeWidget#ruleTreeWidget::branch { background: transparent; border: none; }"
-            "QTreeWidget#ruleTreeWidget::branch:selected { background: transparent; border: none; }"));
+            "QTreeWidget#ruleTreeWidget::branch { background: transparent; border: none; image: none; }"
+            "QTreeWidget#ruleTreeWidget::branch:hover, QTreeWidget#ruleTreeWidget::branch:selected, QTreeWidget#ruleTreeWidget::branch:selected:active, QTreeWidget#ruleTreeWidget::branch:selected:!active { background: transparent; border: none; }"
+            "QTreeWidget#ruleTreeWidget::branch:has-children:!has-siblings:closed, QTreeWidget#ruleTreeWidget::branch:closed:has-children:has-siblings { background: transparent; border: none; image: url(:/branding/tree-closed-light.png); }"
+            "QTreeWidget#ruleTreeWidget::branch:open:has-children:!has-siblings, QTreeWidget#ruleTreeWidget::branch:open:has-children:has-siblings { background: transparent; border: none; image: url(:/branding/tree-open-light.png); }"));
     ruleTree_->setHeaderLabels({QStringLiteral("规则编号"), QStringLiteral("类别"),
                                 QStringLiteral("检测层次"), QStringLiteral("严重等级"),
                                 QStringLiteral("规则摘要")});
@@ -1279,6 +1288,366 @@ ReportCompareDialog::ReportCompareDialog(const analysis::ReportComparison& compa
     connect(closeBtn, &QPushButton::clicked, this, &QDialog::accept);
     layout->addWidget(closeBtn, 0, Qt::AlignRight);
     applyNativeWindowTheme(this, parent && parent->palette().color(QPalette::Window).lightness() < 128);
+}
+
+// ============================================================================
+// RtlSearchDialog (Modern Studio-Native RTL Search)
+// ============================================================================
+
+RtlSearchDialog::RtlSearchDialog(RtlSearchCallbacks callbacks, QWidget* parent)
+    : QDialog(parent), callbacks_(std::move(callbacks)) {
+    setObjectName("rtlSearchDialog");
+    setWindowTitle(QStringLiteral("查找 RTL 关键字"));
+    setWindowFlags(Qt::Window | Qt::WindowTitleHint | Qt::WindowSystemMenuHint | Qt::WindowCloseButtonHint);
+    setModal(false);
+    setMinimumWidth(620);
+
+    const bool isDark = parent && parent->palette().color(QPalette::Window).lightness() < 128;
+
+    auto* root = new QVBoxLayout(this);
+    root->setContentsMargins(18, 16, 18, 16);
+    root->setSpacing(12);
+
+    // Row 1: Unified search input + live counter badge + prev/next navigation
+    auto* searchRow = new QHBoxLayout;
+    searchRow->setSpacing(8);
+
+    queryEdit_ = new QLineEdit(this);
+    queryEdit_->setObjectName("rtlSearchInput");
+    queryEdit_->setPlaceholderText(QStringLiteral("搜索信号名、模块名、宏或 RTL 关键字…"));
+    queryEdit_->setClearButtonEnabled(true);
+    queryEdit_->setMinimumHeight(34);
+    searchRow->addWidget(queryEdit_, 1);
+
+    historyBtn_ = new QPushButton(QStringLiteral("历史 ▾"), this);
+    historyBtn_->setObjectName("rtlSearchHistoryButton");
+    historyBtn_->setToolTip(QStringLiteral("查看最近查找记录"));
+    historyBtn_->setCursor(Qt::PointingHandCursor);
+    historyBtn_->setFixedHeight(34);
+    searchRow->addWidget(historyBtn_);
+
+    matchBadge_ = new QLabel(QStringLiteral("0 处"), this);
+    matchBadge_->setObjectName("rtlSearchMatchBadge");
+    matchBadge_->setAlignment(Qt::AlignCenter);
+    matchBadge_->setMinimumWidth(64);
+    matchBadge_->setFixedHeight(34);
+    matchBadge_->setStyleSheet(isDark
+        ? QStringLiteral("QLabel#rtlSearchMatchBadge { background: #1B212E; color: #97A0B3; border: 1px solid #2E3342; border-radius: 7px; padding: 0 10px; font-size: 12px; font-weight: 600; }")
+        : QStringLiteral("QLabel#rtlSearchMatchBadge { background: #F4F5F7; color: #5E6574; border: 1px solid #D8DCE6; border-radius: 7px; padding: 0 10px; font-size: 12px; font-weight: 600; }"));
+    searchRow->addWidget(matchBadge_);
+
+    auto* prevBtn = new QPushButton(QStringLiteral("‹ 上一个"), this);
+    prevBtn->setObjectName("rtlSearchPrevButton");
+    prevBtn->setFixedHeight(34);
+    prevBtn->setCursor(Qt::PointingHandCursor);
+
+    auto* nextBtn = new QPushButton(QStringLiteral("下一个 ›"), this);
+    nextBtn->setObjectName("primary");
+    nextBtn->setDefault(true);
+    nextBtn->setFixedHeight(34);
+    nextBtn->setCursor(Qt::PointingHandCursor);
+
+    searchRow->addWidget(prevBtn);
+    searchRow->addWidget(nextBtn);
+    root->addLayout(searchRow);
+
+    // Row 2: Compact toggle chips (left) + Workbench-style scope segmented bar (right)
+    auto* toolbarRow = new QHBoxLayout;
+    toolbarRow->setSpacing(8);
+
+    const QString chipCss = isDark
+        ? QStringLiteral(
+            "QPushButton { background: #181B22; color: #97A0B3; border: 1px solid #2E3342; border-radius: 6px; padding: 4px 10px; font-size: 12px; font-weight: 500; }"
+            "QPushButton:hover { color: #F2F4F8; border-color: #3D4456; }"
+            "QPushButton:checked { background: #1B3554; color: #4DA3FF; border-color: #4DA3FF; font-weight: 600; }")
+        : QStringLiteral(
+            "QPushButton { background: #F8F9FB; color: #5E6574; border: 1px solid #D8DCE6; border-radius: 6px; padding: 4px 10px; font-size: 12px; font-weight: 500; }"
+            "QPushButton:hover { color: #1A1D24; border-color: #BCC3D2; }"
+            "QPushButton:checked { background: #E7F2FE; color: #0071E3; border-color: #0071E3; font-weight: 600; }");
+
+    auto makeChip = [&](const QString& label, const QString& tip, bool checked) {
+        auto* btn = new QPushButton(label, this);
+        btn->setCheckable(true);
+        btn->setChecked(checked);
+        btn->setToolTip(tip);
+        btn->setCursor(Qt::PointingHandCursor);
+        btn->setStyleSheet(chipCss);
+        return btn;
+    };
+
+    matchCaseChip_ = makeChip(QStringLiteral("Aa 区分大小写"), QStringLiteral("严格匹配字母大小写"), false);
+    wholeWordChip_ = makeChip(QStringLiteral("全词匹配"), QStringLiteral("仅匹配完整标识符边界"), false);
+    wrapChip_ = makeChip(QStringLiteral("循环查找"), QStringLiteral("到达文件末尾后自动从头继续"), true);
+    toolbarRow->addWidget(matchCaseChip_);
+    toolbarRow->addWidget(wholeWordChip_);
+    toolbarRow->addWidget(wrapChip_);
+    toolbarRow->addStretch(1);
+
+    auto* scopeFrame = new QFrame(this);
+    scopeFrame->setObjectName("severitySegmentedBar");
+    auto* scopeLay = new QHBoxLayout(scopeFrame);
+    scopeLay->setContentsMargins(3, 3, 3, 3);
+    scopeLay->setSpacing(2);
+    auto* scopeGroup = new QButtonGroup(this);
+    const std::array<QString, 3> scopeNames{
+        QStringLiteral("当前文件"), QStringLiteral("已打开文件"), QStringLiteral("整个工程")
+    };
+    for (int i = 0; i < 3; ++i) {
+        auto* btn = new QPushButton(scopeNames[static_cast<std::size_t>(i)], scopeFrame);
+        btn->setCheckable(true);
+        btn->setProperty("filter", true);
+        btn->setCursor(Qt::PointingHandCursor);
+        if (i == 0) btn->setChecked(true);
+        scopeButtons_[static_cast<std::size_t>(i)] = btn;
+        scopeGroup->addButton(btn, i);
+        scopeLay->addWidget(btn);
+        connect(btn, &QPushButton::clicked, this, [this, i] {
+            searchScope_ = i;
+            if (!queryEdit_->text().isEmpty()) runScopeSearch();
+        });
+    }
+    toolbarRow->addWidget(scopeFrame);
+
+    auto* listAllBtn = new QPushButton(QStringLiteral("列出全部"), this);
+    listAllBtn->setObjectName("rtlSearchListAllButton");
+    listAllBtn->setCursor(Qt::PointingHandCursor);
+    listAllBtn->setFixedHeight(30);
+    toolbarRow->addWidget(listAllBtn);
+    root->addLayout(toolbarRow);
+
+    // Subtle status line
+    statusLabel_ = new QLabel(QStringLiteral("输入关键字即可在源码中实时高亮，按回车跳转到下一处匹配"), this);
+    statusLabel_->setObjectName("caption");
+    root->addWidget(statusLabel_);
+
+    // Row 3: Studio-native card panel for all matches (expanded on demand)
+    resultsPanel_ = new QFrame(this);
+    resultsPanel_->setObjectName("tablePanel");
+    resultsPanel_->setFrameShape(QFrame::Box);
+    resultsPanel_->setLineWidth(1);
+    auto* panelLay = new QVBoxLayout(resultsPanel_);
+    panelLay->setContentsMargins(0, 0, 0, 0);
+    panelLay->setSpacing(0);
+
+    auto* headerWrap = new QWidget(resultsPanel_);
+    headerWrap->setObjectName("statisticsTitleBar");
+    auto* headerLay = new QHBoxLayout(headerWrap);
+    headerLay->setContentsMargins(12, 8, 10, 8);
+    headerLay->setSpacing(8);
+    resultsTitle_ = new QLabel(QStringLiteral("匹配结果"), headerWrap);
+    resultsTitle_->setObjectName("statisticsPanelTitle");
+    auto* collapseBtn = new QPushButton(QStringLiteral("收起"), headerWrap);
+    collapseBtn->setFixedHeight(24);
+    collapseBtn->setCursor(Qt::PointingHandCursor);
+    headerLay->addWidget(resultsTitle_, 1);
+    headerLay->addWidget(collapseBtn);
+    panelLay->addWidget(headerWrap);
+
+    resultsTable_ = new QTableWidget(0, 3, resultsPanel_);
+    resultsTable_->setObjectName("rtlSearchResultsTable");
+    resultsTable_->setHorizontalHeaderLabels({QStringLiteral("文件"), QStringLiteral("行号"), QStringLiteral("匹配代码")});
+    resultsTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    resultsTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    resultsTable_->setSelectionMode(QAbstractItemView::SingleSelection);
+    resultsTable_->setAlternatingRowColors(true);
+    resultsTable_->setShowGrid(false);
+    resultsTable_->verticalHeader()->hide();
+    resultsTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Interactive);
+    resultsTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    resultsTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+    resultsTable_->setColumnWidth(0, 165);
+    resultsTable_->setMinimumHeight(210);
+    panelLay->addWidget(resultsTable_, 1);
+    resultsPanel_->setVisible(false);
+    root->addWidget(resultsPanel_, 1);
+
+    auto runStep = [this](bool backward) {
+        const auto q = queryEdit_->text();
+        if (q.isEmpty()) {
+            statusLabel_->setText(QStringLiteral("请输入要查找的关键字。"));
+            return;
+        }
+        recordHistory(q);
+        if (callbacks_.findStep) {
+            const auto [curIdx, total] = callbacks_.findStep(
+                q, backward, wholeWordChip_->isChecked(),
+                matchCaseChip_->isChecked(), wrapChip_->isChecked());
+            if (total <= 0) {
+                matchBadge_->setText(QStringLiteral("0 处"));
+                statusLabel_->setText(QStringLiteral("当前文件中未找到“%1”，可切换到“整个工程”范围检索。").arg(q));
+            } else if (curIdx <= 0) {
+                matchBadge_->setText(QStringLiteral("%1 处").arg(total));
+                statusLabel_->setText(QStringLiteral("已到达文件边界（当前文件共 %1 处匹配）。").arg(total));
+            } else {
+                matchBadge_->setText(QStringLiteral("%1 / %2").arg(curIdx).arg(total));
+                statusLabel_->setText(QStringLiteral("当前文件：第 %1 / %2 处匹配").arg(curIdx).arg(total));
+            }
+        }
+    };
+
+    connect(nextBtn, &QPushButton::clicked, this, [runStep] { runStep(false); });
+    connect(prevBtn, &QPushButton::clicked, this, [runStep] { runStep(true); });
+    connect(queryEdit_, &QLineEdit::returnPressed, this, [runStep] { runStep(false); });
+    connect(listAllBtn, &QPushButton::clicked, this, [this] { runScopeSearch(); });
+
+    auto onOptionsChanged = [this] {
+        updateLiveCounter();
+        if (resultsPanel_->isVisible() && !queryEdit_->text().isEmpty()) {
+            runScopeSearch();
+        }
+    };
+    connect(queryEdit_, &QLineEdit::textChanged, this, onOptionsChanged);
+    connect(wholeWordChip_, &QPushButton::toggled, this, onOptionsChanged);
+    connect(matchCaseChip_, &QPushButton::toggled, this, onOptionsChanged);
+
+    connect(historyBtn_, &QPushButton::clicked, this, [this, isDark] {
+        auto* menu = new QMenu(this);
+        polishRoundedMenuPopup(menu);
+        menu->setStyleSheet(isDark
+            ? QStringLiteral(
+                "QMenu { background-color: #1E212A; border: 1px solid #3D4456; border-radius: 9px; padding: 5px; color: #F2F4F8; }"
+                "QMenu::item { padding: 6px 16px; border-radius: 5px; }"
+                "QMenu::item:selected { background-color: #0A84FF; color: #FFFFFF; }")
+            : QStringLiteral(
+                "QMenu { background-color: #FFFFFF; border: 1px solid #BCC3D2; border-radius: 9px; padding: 5px; color: #1A1D24; }"
+                "QMenu::item { padding: 6px 16px; border-radius: 5px; }"
+                "QMenu::item:selected { background-color: #0071E3; color: #FFFFFF; }"));
+        if (history_.isEmpty()) {
+            auto* emptyAct = menu->addAction(QStringLiteral("暂无最近查找记录"));
+            emptyAct->setEnabled(false);
+        } else {
+            for (const auto& item : history_) {
+                auto* act = menu->addAction(item);
+                connect(act, &QAction::triggered, this, [this, item] {
+                    queryEdit_->setText(item);
+                    queryEdit_->selectAll();
+                    queryEdit_->setFocus();
+                });
+            }
+        }
+        menu->popup(historyBtn_->mapToGlobal(QPoint(0, historyBtn_->height() + 4)));
+        connect(menu, &QMenu::aboutToHide, menu, &QObject::deleteLater);
+    });
+
+    connect(collapseBtn, &QPushButton::clicked, this, [this] {
+        resultsPanel_->setVisible(false);
+        adjustSize();
+    });
+
+    auto jumpRow = [this](int row) {
+        if (row < 0 || row >= lastHits_.size() || !callbacks_.jumpToHit) return;
+        callbacks_.jumpToHit(lastHits_[row], queryEdit_->text(),
+                             wholeWordChip_->isChecked(), matchCaseChip_->isChecked());
+    };
+    connect(resultsTable_, &QTableWidget::cellClicked, this, [jumpRow](int row, int) { jumpRow(row); });
+    connect(resultsTable_, &QTableWidget::cellDoubleClicked, this, [jumpRow](int row, int) { jumpRow(row); });
+
+    adjustSize();
+    applyNativeWindowTheme(this, isDark);
+}
+
+void RtlSearchDialog::setInitialQuery(const QString& query) {
+    if (!query.trimmed().isEmpty()) {
+        queryEdit_->setText(query.trimmed());
+    }
+    focusQueryInput();
+    updateLiveCounter();
+}
+
+void RtlSearchDialog::focusQueryInput() {
+    queryEdit_->setFocus();
+    queryEdit_->selectAll();
+}
+
+void RtlSearchDialog::closeEvent(QCloseEvent* event) {
+    if (callbacks_.onClosed) callbacks_.onClosed();
+    QDialog::closeEvent(event);
+}
+
+void RtlSearchDialog::recordHistory(const QString& query) {
+    if (query.isEmpty()) return;
+    history_.removeAll(query);
+    history_.prepend(query);
+    while (history_.size() > 12) history_.removeLast();
+}
+
+void RtlSearchDialog::updateLiveCounter() {
+    const auto q = queryEdit_->text();
+    if (callbacks_.liveHighlight) {
+        callbacks_.liveHighlight(q, wholeWordChip_->isChecked(), matchCaseChip_->isChecked());
+    }
+    if (q.isEmpty()) {
+        matchBadge_->setText(QStringLiteral("0 处"));
+        statusLabel_->setText(QStringLiteral("输入关键字即可在源码中实时高亮，按回车跳转到下一处匹配"));
+        return;
+    }
+    const int n = callbacks_.countCurrent
+        ? callbacks_.countCurrent(q, wholeWordChip_->isChecked(), matchCaseChip_->isChecked())
+        : 0;
+    matchBadge_->setText(QStringLiteral("%1 处").arg(n));
+    statusLabel_->setText(n > 0
+        ? QStringLiteral("当前文件实时匹配 %1 处，按回车跳转或点击“列出全部”查看明细").arg(n)
+        : QStringLiteral("当前文件无匹配，可切换到“已打开文件”或“整个工程”查看"));
+}
+
+void RtlSearchDialog::runScopeSearch() {
+    const auto q = queryEdit_->text();
+    if (q.isEmpty()) {
+        statusLabel_->setText(QStringLiteral("请输入要查找的关键字。"));
+        return;
+    }
+    recordHistory(q);
+    QList<RtlSearchHit> hits;
+    QString scopeLabel;
+    if (searchScope_ == 0) {
+        scopeLabel = QStringLiteral("当前文件");
+        if (callbacks_.findInCurrent) {
+            hits = callbacks_.findInCurrent(q, wholeWordChip_->isChecked(), matchCaseChip_->isChecked());
+        }
+    } else if (searchScope_ == 1) {
+        scopeLabel = QStringLiteral("已打开文件");
+        if (callbacks_.findInOpenFiles) {
+            hits = callbacks_.findInOpenFiles(q, wholeWordChip_->isChecked(), matchCaseChip_->isChecked());
+        }
+    } else {
+        scopeLabel = QStringLiteral("整个工程");
+        if (callbacks_.findInProject) {
+            hits = callbacks_.findInProject(q, wholeWordChip_->isChecked(), matchCaseChip_->isChecked());
+        }
+    }
+    showResults(scopeLabel, q, hits);
+}
+
+void RtlSearchDialog::showResults(const QString& scopeLabel, const QString& query,
+                                  const QList<RtlSearchHit>& hits) {
+    lastHits_ = hits;
+    QSet<QString> uniqueFiles;
+    resultsTable_->setRowCount(hits.size());
+    QFont monoFont(QStringLiteral("SF Mono"));
+    monoFont.setStyleHint(QFont::Monospace);
+    monoFont.setPointSize(12);
+    for (int i = 0; i < hits.size(); ++i) {
+        const auto& h = hits[i];
+        uniqueFiles.insert(h.filePath);
+        auto* fileItem = new QTableWidgetItem(h.fileName);
+        fileItem->setToolTip(h.filePath);
+        auto* lineItem = new QTableWidgetItem(QString::number(h.line));
+        lineItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        auto* codeItem = new QTableWidgetItem(h.lineText.trimmed());
+        codeItem->setFont(monoFont);
+        codeItem->setToolTip(h.lineText);
+        resultsTable_->setItem(i, 0, fileItem);
+        resultsTable_->setItem(i, 1, lineItem);
+        resultsTable_->setItem(i, 2, codeItem);
+    }
+    resultsTitle_->setText(QStringLiteral("%1 · “%2” 共 %3 处（%4 个文件）")
+        .arg(scopeLabel, query).arg(hits.size()).arg(uniqueFiles.size()));
+    statusLabel_->setText(QStringLiteral("已在%1中找到 %2 处匹配，点击结果行即可直达源码位置。")
+        .arg(scopeLabel).arg(hits.size()));
+    if (!resultsPanel_->isVisible()) {
+        resultsPanel_->setVisible(true);
+        resize(std::max(width(), 680), std::max(height(), 460));
+    }
 }
 
 } // namespace fpga::gui

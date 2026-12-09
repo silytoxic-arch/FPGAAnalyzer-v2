@@ -1,4 +1,5 @@
 #include "analysis/standard_evaluator_internal.h"
+#include "analysis/comment_filter.h"
 
 #include "analysis/verilog_hierarchy_lines.h"
 #include "parser/semantic_analyzer.h"
@@ -2742,7 +2743,7 @@ void checkDefinitelyEmptyVerilogFor(AnalysisResult& result, const core::SourceFi
     // The conditional preprocessor intentionally blanks directive lines, so
     // recover only single-line, object-like numeric defines from the original
     // source. Function-like and expression macros remain unproved.
-    std::istringstream sourceLines(source.content());
+    std::istringstream sourceLines(stripRtlCommentsPreservingLines(source.content(), false));
     for (std::string line; std::getline(sourceLines, line);) {
         const auto first = line.find_first_not_of(" \t\r");
         if (first == std::string::npos || line.compare(first, 7, "`define") != 0) continue;
