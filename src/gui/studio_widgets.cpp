@@ -2,6 +2,7 @@
 #include <QAbstractItemView>
 #include <QApplication>
 #include <QFrame>
+#include <QListView>
 #include <QMenu>
 #include <QPushButton>
 #include <QVBoxLayout>
@@ -204,10 +205,14 @@ QString studioStyleSheet(bool dark) {
         QMenuBar::item:selected { background: @selection; color: @accent; }
         QHeaderView { background: @subtle; border: 0; }
         QTableCornerButton::section { background: @subtle; border: 0; }
-        QComboBox { background: @surface; color: @ink; border: 1px solid @border; border-radius: 7px; padding: 6px 10px; }
+        QComboBox { combobox-popup: 0; background: @surface; color: @ink; border: 1px solid @border; border-radius: 7px; padding: 6px 26px 6px 10px; }
         QComboBox:hover { border-color: @borderStrong; }
-        QComboBox::drop-down { border: 0; width: 22px; }
-        QComboBox QAbstractItemView { background: @surface; color: @ink; border: 1px solid @borderStrong; border-radius: 8px; padding: 4px; outline: 0; selection-background-color: @selection; selection-color: @accent; }
+        QComboBox:focus, QComboBox:on { border: 1.5px solid @accent; }
+        QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right; border: 0; width: 24px; background: transparent; }
+        QComboBox QAbstractItemView { background-color: @surface; color: @ink; border: 1px solid @borderStrong; border-radius: 9px; padding: 5px; outline: 0; selection-background-color: @selection; selection-color: @accent; }
+        QComboBox QAbstractItemView::item { padding: 7px 12px; min-height: 20px; border-radius: 6px; background: transparent; color: @ink; }
+        QComboBox QAbstractItemView::item:hover { background: @subtle; color: @ink; }
+        QComboBox QAbstractItemView::item:selected { background: @selection; color: @accent; font-weight: 600; }
         QStatusBar { background: @surface; color: @secondary; border-top: 1px solid @border; padding: 5px 10px; font-size: 11px; }
         QPushButton { background: @surface; color: @ink; border: 1px solid @border; border-radius: 7px; padding: 7px 13px; min-height: 16px; font-weight: 500; outline: 0; }
         QPushButton:hover { background: @subtle; border-color: @borderStrong; }
@@ -304,11 +309,25 @@ QString studioStyleSheet(bool dark) {
 }
 
 void polishRoundedComboPopup(QComboBox* combo) {
-    if (!combo || !combo->view()) return;
-    if (auto* container = combo->view()->window(); container && container != combo->window()) {
+    if (!combo) return;
+    auto* view = new QListView(combo);
+    view->setFrameShape(QFrame::NoFrame);
+    view->setMouseTracking(true);
+    view->setUniformItemSizes(true);
+    view->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    view->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    view->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    view->setAutoFillBackground(false);
+    if (view->viewport()) {
+        view->viewport()->setAutoFillBackground(false);
+    }
+    combo->setView(view);
+    combo->setMaxVisibleItems(12);
+    if (auto* container = view->window(); container && container != combo->window()) {
+        container->setObjectName(QStringLiteral("comboPopupContainer"));
         container->setWindowFlags(container->windowFlags() | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint);
         container->setAttribute(Qt::WA_TranslucentBackground, true);
-        container->setStyleSheet(QStringLiteral("background: transparent; border: none;"));
+        container->setStyleSheet(QStringLiteral("QWidget#comboPopupContainer { background: transparent; border: none; }"));
     }
 }
 
