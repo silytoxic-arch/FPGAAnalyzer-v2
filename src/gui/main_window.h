@@ -88,6 +88,7 @@ private:
     QTreeWidget* projectTree_{nullptr};
     QPlainTextEdit* sourceEditor_{nullptr};
     QTableWidget* problemsTable_{nullptr};
+    QTableWidget* softwareMetricsTable_{nullptr};
     QTableWidget* statisticsTable_{nullptr};
     QPlainTextEdit* violationDetails_{nullptr};
     QStackedWidget* pages_{nullptr};

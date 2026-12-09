@@ -800,6 +800,12 @@ std::vector<DesignUnitInfo> parseVerilog(const core::SourceFile& source,
         }
         std::size_t end = body;
         while (end < tokens.size() && !tokenIs(tokens[end], "endmodule", false)) ++end;
+        unit.endLine = end < tokens.size()
+            ? tokens[end].line
+            : (tokens.empty() ? tokens[i].line : tokens.back().line);
+        unit.lineCount = unit.endLine >= tokens[i].line
+            ? (unit.endLine - tokens[i].line + 1)
+            : 1;
 
         if (i + 3 < body && tokens[i + 2].text == "#" && tokens[i + 3].text == "(") {
             const auto afterParameters = skipParenthesized(tokens, i + 3, body);
@@ -1015,6 +1021,12 @@ std::vector<DesignUnitInfo> parseVhdl(const core::SourceFile& source,
                      (tokenIs(tokens[entityEnd + 1], "entity") ||
                       tokenIs(tokens[entityEnd + 1], tokens[i + 1].text) ||
                       tokens[entityEnd + 1].text == ";"))) ++entityEnd;
+            unit.endLine = entityEnd < tokens.size()
+                ? tokens[entityEnd].line
+                : (tokens.empty() ? tokens[i].line : tokens.back().line);
+            unit.lineCount = unit.endLine >= tokens[i].line
+                ? (unit.endLine - tokens[i].line + 1)
+                : 1;
             for (std::size_t token = i + 3; token + 1 < entityEnd; ++token) {
                 if ((!tokenIs(tokens[token], "port") && !tokenIs(tokens[token], "generic")) ||
                     tokens[token + 1].text != "(") continue;
@@ -1049,6 +1061,14 @@ std::vector<DesignUnitInfo> parseVhdl(const core::SourceFile& source,
                  tokenIs(tokens[end + 1], tokens[i + 1].text))) break;
             ++end;
         }
+        const std::size_t archEndLine = end < tokens.size()
+            ? tokens[end].line
+            : (tokens.empty() ? tokens[i].line : tokens.back().line);
+        const std::size_t archLines = archEndLine >= tokens[i].line
+            ? (archEndLine - tokens[i].line + 1)
+            : 1;
+        owner->lineCount += archLines;
+        if (archEndLine > owner->endLine) owner->endLine = archEndLine;
         // Preserve the high-confidence subset needed by hierarchy-aware clock
         // path checks.  Do not fold process, generate or block contents into
         // architecture-level wiring: those nodes have separate native

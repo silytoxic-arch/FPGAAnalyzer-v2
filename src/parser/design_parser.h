@@ -203,6 +203,8 @@ struct DesignUnitInfo {
     std::vector<DuplicateDeclarationInfo> duplicatePortDeclarations;
     std::vector<DuplicateDeclarationInfo> duplicateParameterDeclarations;
     std::vector<SimpleSignalTransferInfo> simpleSignalTransfers;
+    std::size_t endLine{0};
+    std::size_t lineCount{0};
 };
 
 struct SyntaxIssue {

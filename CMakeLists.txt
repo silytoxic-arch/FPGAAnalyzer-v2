@@ -27,6 +27,7 @@ add_library(fpga_core STATIC
     src/analysis/auto_fixer.cpp
     src/analysis/baseline.cpp
     src/analysis/line_statistics.cpp
+    src/analysis/software_metrics.cpp
     src/analysis/report_diff.cpp
     src/analysis/rule_catalog.cpp
     src/analysis/rule_localization.cpp

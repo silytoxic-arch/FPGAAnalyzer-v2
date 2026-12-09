@@ -2,6 +2,7 @@
 #include "analysis/report_diff.h"
 #include "analysis/rule_catalog.h"
 #include "analysis/rule_localization.h"
+#include "analysis/software_metrics.h"
 #include "analysis/standard_evaluator.h"
 #include "analysis/standard_profiles.h"
 #include "core/application_info.h"
@@ -184,6 +185,74 @@ void writeLineStatisticsCsv(const analysis::AnalysisResult& result, std::ostream
         row("语言", lineStatisticsLanguageName(language.language), language.files, language.lines);
     for (const auto& file : result.lineStatistics.files)
         row("文件", statisticsPath(file.file), 1, file.lines);
+
+    const auto sw = analysis::computeSoftwareMetrics(result);
+    const auto csvEscape = [&](std::string_view value) {
+        output << '"';
+        for (char c : value) { if (c == '"') output << '"'; output << c; }
+        output << '"';
+    };
+    const auto metricRow = [&](int idx, std::string_view name, std::string_view val, std::string_view desc) {
+        output << idx << ',';
+        csvEscape(name); output << ',';
+        csvEscape(val); output << ',';
+        csvEscape(desc); output << "\r\n";
+    };
+    std::ostringstream rateBuf;
+    rateBuf << std::fixed << std::setprecision(1) << sw.commentRate << '%';
+    output << "\r\n序号,度量数据,度量值,采集说明\r\n";
+    metricRow(1, "代码总行数", std::to_string(sw.totalLines),
+              "代码总行数=有效行数+单独注释行+空行");
+    metricRow(2, "代码有效行数", std::to_string(sw.effectiveLines), "—");
+    metricRow(3, "注释率", rateBuf.str(), "单独注释行 / 代码总行数");
+    metricRow(4, "总模块数", std::to_string(sw.totalModules),
+              "统计硬件描述语言代码模块/实体数");
+    {
+        std::string largeDesc = "统计规模超过 1000 行的硬件描述语言模块数";
+        if (!sw.largeModules.empty()) {
+            largeDesc += "：";
+            for (std::size_t i = 0; i < sw.largeModules.size(); ++i) {
+                if (i) largeDesc += "、";
+                largeDesc += sw.largeModules[i].name + "(" + std::to_string(sw.largeModules[i].lineCount) + "行)";
+            }
+        }
+        metricRow(5, "规模大于 1000 行的模块数", std::to_string(sw.modulesOver1000Lines), largeDesc);
+    }
+    {
+        const std::string maxVal = sw.maxNonTopModuleLines > 0
+            ? (std::to_string(sw.maxNonTopModuleLines) + " (" + sw.maxNonTopModuleName + ")")
+            : std::string("0");
+        metricRow(6, "最大模块的代码行数", maxVal,
+                  "统计除顶层文件外的硬件描述语言最大模块行数");
+    }
+    {
+        std::string clkDesc;
+        for (std::size_t i = 0; i < sw.clockDomains.size(); ++i) {
+            if (i) clkDesc += ", ";
+            clkDesc += sw.clockDomains[i];
+        }
+        if (clkDesc.empty()) clkDesc = "未识别到显式时钟域";
+        metricRow(7, "时钟域", std::to_string(sw.clockDomains.size()), clkDesc);
+    }
+    {
+        std::string ipDesc;
+        for (std::size_t i = 0; i < sw.ipCores.size(); ++i) {
+            if (i) ipDesc += "；";
+            ipDesc += sw.ipCores[i].name + " [" + sw.ipCores[i].type + ", " + sw.ipCores[i].version + "]";
+        }
+        if (ipDesc.empty()) ipDesc = "未检出外部/封装 IP 核";
+        metricRow(8, "IP 核", std::to_string(sw.ipCores.size()), ipDesc);
+    }
+    if (!sw.ipCores.empty()) {
+        output << "\r\nIP 核名称,类型,版本,来源,例化次数\r\n";
+        for (const auto& ip : sw.ipCores) {
+            csvEscape(ip.name); output << ',';
+            csvEscape(ip.type); output << ',';
+            csvEscape(ip.version); output << ',';
+            csvEscape(ip.source); output << ',';
+            output << ip.instanceCount << "\r\n";
+        }
+    }
 }
 
 void writeText(const analysis::AnalysisResult& result, std::ostream& output) {
@@ -347,7 +416,37 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
         output << ",\"language\":"; jsonString(output, lineStatisticsLanguageName(file.language));
         output << ",\"lines\":"; countsJson(file.lines); output << '}';
     }
-    output << "]},\"summary\":{\"filesAnalyzed\":" << result.filesAnalyzed
+    output << "]},\"softwareMetrics\":{";
+    {
+        const auto sw = analysis::computeSoftwareMetrics(result);
+        std::ostringstream rateBuf;
+        rateBuf << std::fixed << std::setprecision(2) << sw.commentRate;
+        output << "\"totalLines\":" << sw.totalLines
+               << ",\"effectiveLines\":" << sw.effectiveLines
+               << ",\"commentLines\":" << sw.commentLines
+               << ",\"blankLines\":" << sw.blankLines
+               << ",\"commentRate\":" << rateBuf.str()
+               << ",\"totalModules\":" << sw.totalModules
+               << ",\"modulesOver1000Lines\":" << sw.modulesOver1000Lines
+               << ",\"maxNonTopModuleLines\":" << sw.maxNonTopModuleLines
+               << ",\"maxNonTopModuleName\":"; jsonString(output, sw.maxNonTopModuleName);
+        output << ",\"clockDomains\":[";
+        for (std::size_t i = 0; i < sw.clockDomains.size(); ++i) {
+            if (i) output << ',';
+            jsonString(output, sw.clockDomains[i]);
+        }
+        output << "],\"ipCores\":[";
+        for (std::size_t i = 0; i < sw.ipCores.size(); ++i) {
+            if (i) output << ',';
+            output << "{\"name\":"; jsonString(output, sw.ipCores[i].name);
+            output << ",\"type\":"; jsonString(output, sw.ipCores[i].type);
+            output << ",\"version\":"; jsonString(output, sw.ipCores[i].version);
+            output << ",\"source\":"; jsonString(output, sw.ipCores[i].source);
+            output << ",\"instanceCount\":" << sw.ipCores[i].instanceCount << '}';
+        }
+        output << "]}";
+    }
+    output << ",\"summary\":{\"filesAnalyzed\":" << result.filesAnalyzed
            << ",\"designUnits\":" << result.designUnits << ",\"violations\":"
            << result.violations.size() << ",\"topLevelUnits\":" << topLevelCount
            << ",\"instances\":" << instanceCount << ",\"clocks\":" << clockCount
@@ -967,6 +1066,76 @@ void writeHtml(const analysis::AnalysisResult& result, std::ostream& output) {
             output << "<div class=\"empty\">相对历史基线无新增回归问题。</div>";
         }
         output << "</div>";
+    }
+    {
+        const auto sw = analysis::computeSoftwareMetrics(result);
+        std::ostringstream rateBuf;
+        rateBuf << std::fixed << std::setprecision(1) << sw.commentRate << '%';
+        output << "<h2>软件度量信息</h2><div class=\"panel\"><table><thead><tr>"
+                  "<th>序号</th><th>度量数据</th><th>度量值</th><th>采集说明 / 明细</th>"
+                  "</tr></thead><tbody>";
+        const auto smRow = [&](int idx, std::string_view name, std::string_view val, std::string_view desc) {
+            output << "<tr><td>" << idx << "</td><td>"; htmlText(output, name);
+            output << "</td><td><b>"; htmlText(output, val);
+            output << "</b></td><td>"; htmlText(output, desc);
+            output << "</td></tr>";
+        };
+        smRow(1, "代码总行数", std::to_string(sw.totalLines),
+              "代码总行数 = 有效行数 + 单独注释行 + 空行");
+        smRow(2, "代码有效行数", std::to_string(sw.effectiveLines), "—");
+        smRow(3, "注释率", rateBuf.str(), "单独注释行 / 代码总行数");
+        smRow(4, "总模块数", std::to_string(sw.totalModules),
+              "统计硬件描述语言代码模块/实体数");
+        {
+            std::string largeDesc = "统计规模超过 1000 行的硬件描述语言模块数";
+            if (!sw.largeModules.empty()) {
+                largeDesc += "：";
+                for (std::size_t i = 0; i < sw.largeModules.size(); ++i) {
+                    if (i) largeDesc += "、";
+                    largeDesc += sw.largeModules[i].name + " (" + std::to_string(sw.largeModules[i].lineCount) + " 行)";
+                }
+            }
+            smRow(5, "规模大于 1000 行的模块数", std::to_string(sw.modulesOver1000Lines), largeDesc);
+        }
+        {
+            const std::string maxVal = sw.maxNonTopModuleLines > 0
+                ? (std::to_string(sw.maxNonTopModuleLines) + " 行 (" + sw.maxNonTopModuleName + ")")
+                : std::string("0");
+            smRow(6, "最大模块的代码行数", maxVal,
+                  "统计除顶层文件外的硬件描述语言最大模块行数");
+        }
+        {
+            std::string clkDesc;
+            for (std::size_t i = 0; i < sw.clockDomains.size(); ++i) {
+                if (i) clkDesc += ", ";
+                clkDesc += sw.clockDomains[i];
+            }
+            if (clkDesc.empty()) clkDesc = "未识别到显式时钟域";
+            smRow(7, "时钟域", std::to_string(sw.clockDomains.size()) + " 个", clkDesc);
+        }
+        {
+            std::string ipDesc;
+            for (std::size_t i = 0; i < sw.ipCores.size(); ++i) {
+                if (i) ipDesc += "；";
+                ipDesc += sw.ipCores[i].name + " [" + sw.ipCores[i].type + ", " + sw.ipCores[i].version + "]";
+            }
+            if (ipDesc.empty()) ipDesc = "未检出外部/封装 IP 核";
+            smRow(8, "IP 核", std::to_string(sw.ipCores.size()) + " 个", ipDesc);
+        }
+        output << "</tbody></table></div>";
+        if (!sw.ipCores.empty()) {
+            output << "<h2>IP 核明细</h2><div class=\"panel\"><table><thead><tr>"
+                      "<th>IP 核名称</th><th>类型（商用/自研）</th><th>版本</th><th>来源</th><th>例化次数</th>"
+                      "</tr></thead><tbody>";
+            for (const auto& ip : sw.ipCores) {
+                output << "<tr><td><code>"; htmlText(output, ip.name);
+                output << "</code></td><td>"; htmlText(output, ip.type);
+                output << "</td><td>"; htmlText(output, ip.version);
+                output << "</td><td>"; htmlText(output, ip.source);
+                output << "</td><td>" << ip.instanceCount << "</td></tr>";
+            }
+            output << "</tbody></table></div>";
+        }
     }
     output << "<h2>代码行数统计</h2><p class=\"sub\">统计原始源码，包含条件编译分支。"
               "混合代码/注释行计为代码行；总行数 = 代码行 + 注释行 + 空白行。</p>"

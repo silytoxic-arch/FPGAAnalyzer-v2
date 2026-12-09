@@ -7,6 +7,7 @@
 #include "analysis/baseline.h"
 #include "analysis/report_diff.h"
 #include "analysis/rule_localization.h"
+#include "analysis/software_metrics.h"
 #include "analysis/standard_profiles.h"
 #include "analysis/waiver_store.h"
 #include "analysis/yosys_backend.h"
@@ -522,6 +523,30 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     statisticsTable_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     statisticsTable_->setToolTip(tr("统计原始源码，包含条件编译分支。混合代码/注释行计为代码行；总行数 = 代码行 + 注释行 + 空白行。双击文件查看源码。语言汇总保持在顶部，点击表头对文件明细排序。"));
 
+    softwareMetricsTable_ = new QTableWidget(0, 4, this);
+    softwareMetricsTable_->setObjectName("softwareMetricsTable");
+    softwareMetricsTable_->setLayoutDirection(Qt::LeftToRight);
+    softwareMetricsTable_->setHorizontalHeaderLabels(
+        {tr("序号"), tr("度量数据"), tr("度量值"), tr("采集说明 / 明细")});
+    softwareMetricsTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    softwareMetricsTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    softwareMetricsTable_->setSelectionMode(QAbstractItemView::SingleSelection);
+    softwareMetricsTable_->setAlternatingRowColors(false);
+    softwareMetricsTable_->setShowGrid(true);
+    softwareMetricsTable_->setGridStyle(Qt::SolidLine);
+    softwareMetricsTable_->setFrameShape(QFrame::Box);
+    softwareMetricsTable_->setFrameShadow(QFrame::Plain);
+    softwareMetricsTable_->setLineWidth(1);
+    softwareMetricsTable_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    softwareMetricsTable_->verticalHeader()->hide();
+    softwareMetricsTable_->verticalHeader()->setDefaultSectionSize(32);
+    softwareMetricsTable_->horizontalHeader()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    softwareMetricsTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+    softwareMetricsTable_->horizontalHeader()->setStretchLastSection(true);
+    softwareMetricsTable_->setColumnWidth(0, 56);
+    softwareMetricsTable_->setColumnWidth(1, 210);
+    softwareMetricsTable_->setColumnWidth(2, 220);
+
     violationDetails_ = new QPlainTextEdit(this);
     violationDetails_->setObjectName("violationDetails");
     violationDetails_->setReadOnly(true);
@@ -647,7 +672,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     connect(sidebarAction,&QAction::toggled,navigation,&QWidget::setVisible);
 
     const std::array titles{tr("源文件"), tr("实例"), tr("警告 / 错误"), tr("建议 / 提示"),
-                            tr("总行数"), tr("代码行"), tr("注释行"), tr("空白行")};
+                            tr("代码总行数"), tr("代码有效行数"), tr("注释率"), tr("总模块数")};
     auto panel = [](const QString& title, QWidget* content) {
         auto* widget = new QWidget;
         widget->setObjectName("panel");
@@ -860,6 +885,25 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             notice->setWordWrap(true);
             notice->setObjectName("notice");
             layout->addWidget(notice);
+            auto* softwareMetricsPanel = new QFrame(widget);
+            softwareMetricsPanel->setObjectName("statisticsPanel");
+            softwareMetricsPanel->setAttribute(Qt::WA_StyledBackground, true);
+            softwareMetricsPanel->setFrameShape(QFrame::Box);
+            softwareMetricsPanel->setFrameShadow(QFrame::Plain);
+            softwareMetricsPanel->setLineWidth(1);
+            auto* smLayout = new QVBoxLayout(softwareMetricsPanel);
+            smLayout->setContentsMargins(0, 0, 0, 0);
+            smLayout->setSpacing(0);
+            auto* smTitleBar = new QWidget(softwareMetricsPanel);
+            smTitleBar->setObjectName("statisticsTitleBar");
+            auto* smTitleLayout = new QHBoxLayout(smTitleBar);
+            smTitleLayout->setContentsMargins(12, 8, 12, 8);
+            auto* smTitle = new QLabel(tr("软件度量信息（8 项核心指标）"), smTitleBar);
+            smTitle->setObjectName("statisticsPanelTitle");
+            smTitleLayout->addWidget(smTitle, 1);
+            smLayout->addWidget(smTitleBar);
+            smLayout->addWidget(softwareMetricsTable_, 1);
+
             auto* statisticsPanel = new QFrame(widget);
             statisticsPanel->setObjectName("statisticsPanel");
             statisticsPanel->setAttribute(Qt::WA_StyledBackground, true);
@@ -885,7 +929,16 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             }
             statisticsLayout->addWidget(titleBar);
             statisticsLayout->addWidget(statisticsTable_);
-            layout->addWidget(statisticsPanel, 1);
+
+            auto* metricsSplit = new QSplitter(Qt::Vertical, widget);
+            metricsSplit->setObjectName("metricsSplitter");
+            metricsSplit->setHandleWidth(6);
+            metricsSplit->addWidget(softwareMetricsPanel);
+            metricsSplit->addWidget(statisticsPanel);
+            metricsSplit->setStretchFactor(0, 4);
+            metricsSplit->setStretchFactor(1, 5);
+            metricsSplit->setSizes({310, 340});
+            layout->addWidget(metricsSplit, 1);
             auto* hint = new QLabel(tr("双击文件查看源码 · 结果可离线导出"));
             hint->setObjectName("caption");
             layout->addWidget(hint);
@@ -1310,6 +1363,7 @@ void MainWindow::runAnalysis() {
     lastResult_.reset();
     loadedSourcePath_.clear();
     problemsTable_->setRowCount(0);
+    if (softwareMetricsTable_) softwareMetricsTable_->setRowCount(0);
     statisticsTable_->setRowCount(0);
     violationDetails_->clear();
     sourceEditor_->clear();
@@ -1392,9 +1446,15 @@ void MainWindow::populateResult() {
         if (issue.severity == analysis::Severity::Info || issue.severity == analysis::Severity::Suggestion) ++infos;
         else ++warnings;
     }
-    const std::array counts{statistics.files.size(), instances, warnings, infos,
-        statistics.total.total, statistics.total.code, statistics.total.comment, statistics.total.blank};
-    for (int i = 0; i < 8; ++i) metricValues_[i]->setText(QLocale().toString(static_cast<qulonglong>(counts[i])));
+    const auto swMetrics = analysis::computeSoftwareMetrics(*lastResult_);
+    const std::array topCounts{statistics.files.size(), instances, warnings, infos};
+    for (int i = 0; i < 4; ++i) {
+        metricValues_[i]->setText(QLocale().toString(static_cast<qulonglong>(topCounts[i])));
+    }
+    metricValues_[4]->setText(QLocale().toString(static_cast<qulonglong>(swMetrics.totalLines)));
+    metricValues_[5]->setText(QLocale().toString(static_cast<qulonglong>(swMetrics.effectiveLines)));
+    metricValues_[6]->setText(QStringLiteral("%1%").arg(swMetrics.commentRate, 0, 'f', 1));
+    metricValues_[7]->setText(QLocale().toString(static_cast<qulonglong>(swMetrics.totalModules)));
     const bool isDarkNow = palette().color(QPalette::Window).lightness() < 128;
     metricValues_[2]->setStyleSheet(warnings > 0
         ? QStringLiteral("color: %1;").arg(isDarkNow ? "#FF6961" : "#D92D20")
@@ -1406,10 +1466,121 @@ void MainWindow::populateResult() {
     metricNotes_[1]->setText(tr("设计单元间实例关系"));
     metricNotes_[2]->setText(tr("需要优先检查"));
     metricNotes_[3]->setText(tr("编码规范与设计建议"));
-    metricNotes_[4]->setText(tr("%1 个 HDL 文件").arg(statistics.files.size()));
-    for (int i = 5; i < 8; ++i) {
-        const double percent = statistics.total.total ? 100.0 * counts[i] / statistics.total.total : 0.0;
-        metricNotes_[i]->setText(tr("占总行数 %1%").arg(percent, 0, 'f', 1));
+    metricNotes_[4]->setText(tr("%1 个 HDL 文件 · 有效+注释+空行").arg(statistics.files.size()));
+    const double effectivePct = swMetrics.totalLines
+        ? 100.0 * static_cast<double>(swMetrics.effectiveLines) / static_cast<double>(swMetrics.totalLines)
+        : 0.0;
+    metricNotes_[5]->setText(tr("占总行数 %1%").arg(effectivePct, 0, 'f', 1));
+    metricNotes_[6]->setText(tr("单独注释 %1 行 · 空行 %2 行")
+                                 .arg(QLocale().toString(static_cast<qulonglong>(swMetrics.commentLines)),
+                                      QLocale().toString(static_cast<qulonglong>(swMetrics.blankLines))));
+    metricNotes_[7]->setText(tr(">1000行: %1 · 时钟域: %2 · IP核: %3")
+                                 .arg(swMetrics.modulesOver1000Lines)
+                                 .arg(swMetrics.clockDomains.size())
+                                 .arg(swMetrics.ipCores.size()));
+
+    if (softwareMetricsTable_) {
+        softwareMetricsTable_->setRowCount(0);
+        const auto addMetricRow = [&](int index, const QString& name,
+                                      const QString& value, const QString& detail) {
+            const int r = softwareMetricsTable_->rowCount();
+            softwareMetricsTable_->insertRow(r);
+            auto* idxItem = new QTableWidgetItem(QString::number(index));
+            idxItem->setTextAlignment(Qt::AlignCenter);
+            auto* nameItem = new QTableWidgetItem(name);
+            auto* valItem = new QTableWidgetItem(value);
+            QFont boldFont = valItem->font();
+            boldFont.setBold(true);
+            valItem->setFont(boldFont);
+            auto* detailItem = new QTableWidgetItem(detail);
+            detailItem->setToolTip(detail);
+            softwareMetricsTable_->setItem(r, 0, idxItem);
+            softwareMetricsTable_->setItem(r, 1, nameItem);
+            softwareMetricsTable_->setItem(r, 2, valItem);
+            softwareMetricsTable_->setItem(r, 3, detailItem);
+        };
+
+        // 1. 代码总行数
+        addMetricRow(
+            1, tr("代码总行数"),
+            QLocale().toString(static_cast<qulonglong>(swMetrics.totalLines)),
+            tr("代码总行数 = 有效行数(%1) + 单独注释行(%2) + 空行(%3)")
+                .arg(QLocale().toString(static_cast<qulonglong>(swMetrics.effectiveLines)),
+                     QLocale().toString(static_cast<qulonglong>(swMetrics.commentLines)),
+                     QLocale().toString(static_cast<qulonglong>(swMetrics.blankLines))));
+        // 2. 代码有效行数
+        addMetricRow(
+            2, tr("代码有效行数"),
+            QLocale().toString(static_cast<qulonglong>(swMetrics.effectiveLines)),
+            tr("占代码总行数 %1%（混合代码/注释行计为有效行）").arg(effectivePct, 0, 'f', 1));
+        // 3. 注释率
+        addMetricRow(
+            3, tr("注释率"),
+            QStringLiteral("%1%").arg(swMetrics.commentRate, 0, 'f', 1),
+            tr("单独注释行 / 代码总行数（%1 / %2）")
+                .arg(QLocale().toString(static_cast<qulonglong>(swMetrics.commentLines)),
+                     QLocale().toString(static_cast<qulonglong>(swMetrics.totalLines))));
+        // 4. 总模块数
+        addMetricRow(
+            4, tr("总模块数"),
+            QStringLiteral("%1 个").arg(swMetrics.totalModules),
+            tr("统计硬件描述语言代码（Verilog / SystemVerilog / VHDL）模块与实体总数"));
+        // 5. 规模大于 1000 行的模块数
+        QString largeDetail = tr("统计规模超过 1000 行的硬件描述语言模块数");
+        if (!swMetrics.largeModules.empty()) {
+            QStringList names;
+            for (const auto& m : swMetrics.largeModules) {
+                names << QStringLiteral("%1 (%2 行)")
+                             .arg(QString::fromUtf8(m.name.c_str()),
+                                  QLocale().toString(static_cast<qulonglong>(m.lineCount)));
+            }
+            largeDetail = tr("超限模块：%1").arg(names.join(QStringLiteral("、")));
+        }
+        addMetricRow(
+            5, tr("规模大于 1000 行的模块数"),
+            QStringLiteral("%1 个").arg(swMetrics.modulesOver1000Lines),
+            largeDetail);
+        // 6. 最大模块的代码行数
+        QString maxVal = QStringLiteral("0");
+        QString maxDetail = tr("统计除顶层文件外的硬件描述语言最大模块行数");
+        if (swMetrics.maxNonTopModuleLines > 0) {
+            maxVal = tr("%1 行 (%2)")
+                         .arg(QLocale().toString(static_cast<qulonglong>(swMetrics.maxNonTopModuleLines)),
+                              QString::fromUtf8(swMetrics.maxNonTopModuleName.c_str()));
+            maxDetail = tr("除顶层文件外的最大模块：%1（%2）")
+                            .arg(QString::fromUtf8(swMetrics.maxNonTopModuleName.c_str()),
+                                 QFileInfo(QString::fromUtf8(swMetrics.maxNonTopModuleFile.c_str())).fileName());
+        } else if (swMetrics.maxOverallModuleLines > 0) {
+            maxDetail = tr("当前工程仅含顶层文件（顶层最大模块 %1 共 %2 行）")
+                            .arg(QString::fromUtf8(swMetrics.maxOverallModuleName.c_str()),
+                                 QLocale().toString(static_cast<qulonglong>(swMetrics.maxOverallModuleLines)));
+        }
+        addMetricRow(6, tr("最大模块的代码行数"), maxVal, maxDetail);
+        // 7. 时钟域
+        QStringList clkList;
+        for (const auto& clk : swMetrics.clockDomains) {
+            clkList << QString::fromUtf8(clk.c_str());
+        }
+        addMetricRow(
+            7, tr("时钟域"),
+            QStringLiteral("%1 个").arg(swMetrics.clockDomains.size()),
+            clkList.isEmpty()
+                ? tr("未在当前 HDL 源码中识别到显式时钟域")
+                : tr("已识别时钟域：%1").arg(clkList.join(QStringLiteral(", "))));
+        // 8. IP 核
+        QStringList ipList;
+        for (const auto& ip : swMetrics.ipCores) {
+            ipList << QStringLiteral("%1 [%2 · %3]")
+                          .arg(QString::fromUtf8(ip.name.c_str()),
+                               QString::fromUtf8(ip.type.c_str()),
+                               QString::fromUtf8(ip.version.c_str()));
+        }
+        addMetricRow(
+            8, tr("IP 核"),
+            QStringLiteral("%1 个").arg(swMetrics.ipCores.size()),
+            ipList.isEmpty()
+                ? tr("未检出外部/封装 IP 核（可在“分析配置”中配置黑盒 IP 名称）")
+                : tr("名称 [类型 · 版本]：%1").arg(ipList.join(QStringLiteral("；"))));
     }
     sourceTitle_->setText(tr("源码预览"));
     int summaryOrder = 0;
