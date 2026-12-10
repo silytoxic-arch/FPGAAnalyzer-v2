@@ -2,7 +2,7 @@
 <rect width="512" height="512" fill="#E5E5E5"/>
 <g id="HDL / App Icon V3">
 <g clip-path="url(#clip0_0_1)">
-<rect width="512" height="512" rx="114" fill="url(#paint0_linear_0_1)"/>
+<rect width="512" height="512" fill="url(#paint0_linear_0_1)"/>
 <circle id="Ambient Glow" cx="256" cy="248" r="200" fill="url(#paint1_radial_0_1)"/>
 <g id="EDA Substrate Grid" clip-path="url(#clip1_0_1)">
 <g id="Group">
@@ -56,7 +56,7 @@
 <path id="Vector_12" d="M164 271.5C168.142 271.5 171.5 268.142 171.5 264C171.5 259.858 168.142 256.5 164 256.5C159.858 256.5 156.5 259.858 156.5 264C156.5 268.142 159.858 271.5 164 271.5Z" fill="#F8FAFC"/>
 </g>
 </g>
-<rect x="1" y="1" width="510" height="510" rx="113" stroke="url(#paint19_linear_0_1)" stroke-width="2"/>
+<rect x="1" y="1" width="510" height="510" stroke="url(#paint19_linear_0_1)" stroke-width="2"/>
 </g>
 <defs>
 <filter id="filter0_d_0_1" x="90" y="104" width="332" height="332" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
@@ -177,7 +177,7 @@
 <stop offset="1" stop-color="#38BDF7" stop-opacity="0.16"/>
 </linearGradient>
 <clipPath id="clip0_0_1">
-<rect width="512" height="512" rx="114" fill="white"/>
+<rect width="512" height="512" fill="white"/>
 </clipPath>
 <clipPath id="clip1_0_1">
 <rect width="512" height="512" fill="white"/>
