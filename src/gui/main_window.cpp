@@ -180,7 +180,7 @@ protected:
             event->accept();
             return;
         }
-        viewport()->unsetCursor();
+        viewport()->setCursor(Qt::ArrowCursor);
         QHeaderView::mouseMoveEvent(event);
     }
     void mouseReleaseEvent(QMouseEvent* event) override {
@@ -197,7 +197,7 @@ protected:
         QHeaderView::resizeEvent(event);
     }
     void leaveEvent(QEvent* event) override {
-        if (resizingColumn_ < 0) viewport()->unsetCursor();
+        if (resizingColumn_ < 0) viewport()->setCursor(Qt::ArrowCursor);
         QHeaderView::leaveEvent(event);
     }
 private:
@@ -477,18 +477,30 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     sourceEditor_->setPlaceholderText(tr("选择 RTL 源码文件后即可分析；支持多选 Verilog、SystemVerilog 和 VHDL。"));
     sourceEditor_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
 
+    setCursor(Qt::ArrowCursor);
     projectTree_ = new QTreeWidget(this);
     projectTree_->setObjectName("projectTree");
     projectTree_->setColumnCount(3);
     projectTree_->setHeaderLabels({tr("设计单元 / 实例"), tr("类型"), tr("源文件")});
+    projectTree_->header()->setStretchLastSection(false);
     projectTree_->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
     projectTree_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    projectTree_->header()->setSectionResizeMode(2, QHeaderView::Stretch);
+    projectTree_->header()->setSectionResizeMode(2, QHeaderView::Interactive);
+    projectTree_->setTextElideMode(Qt::ElideNone);
+    projectTree_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    projectTree_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    projectTree_->viewport()->setCursor(Qt::ArrowCursor);
     auto* emptyRoot = new QTreeWidgetItem(projectTree_, {tr("尚未加载工程")});
     emptyRoot->setFlags(Qt::NoItemFlags);
     projectTree_->setHeaderHidden(true);
     projectTree_->setColumnHidden(1, true);
     projectTree_->setColumnHidden(2, true);
+    connect(projectTree_, &QTreeWidget::itemExpanded, this, [this](QTreeWidgetItem*) {
+        projectTree_->resizeColumnToContents(0);
+    });
+    connect(projectTree_, &QTreeWidget::itemCollapsed, this, [this](QTreeWidgetItem*) {
+        projectTree_->resizeColumnToContents(0);
+    });
 
     problemsTable_ = new ResultTable(0, 6, this);
     problemsTable_->setObjectName("problemsTable");
@@ -609,11 +621,13 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
 
     auto* workbench = new QWidget(this);
     workbench->setObjectName("workbench");
+    workbench->setCursor(Qt::ArrowCursor);
     auto* shell = new QHBoxLayout(workbench);
     shell->setContentsMargins(0, 0, 0, 0);
     shell->setSpacing(0);
     auto* navigation = new QWidget(workbench);
     navigation->setObjectName("navigation");
+    navigation->setCursor(Qt::ArrowCursor);
     navigation->setMinimumWidth(180);
     navigation->setMaximumWidth(320);
     auto* nav = new QVBoxLayout(navigation);
@@ -964,6 +978,9 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             layout->addWidget(hint);
         }
         pages_->addWidget(widget);
+    }
+    for (auto* table : {problemsTable_, softwareMetricsTable_, statisticsTable_}) {
+        if (table && table->viewport()) table->viewport()->setCursor(Qt::ArrowCursor);
     }
     for (auto* table : {problemsTable_, statisticsTable_}) {
         table->setAlternatingRowColors(false);
@@ -1977,6 +1994,7 @@ void MainWindow::populateResult() {
             populateUnitChildren(populateUnitChildren, item, *unit, stack, 1);
         }
     }
+    projectTree_->resizeColumnToContents(0);
 
     const QSignalBlocker problemSignals(problemsTable_);
     problemsTable_->setSortingEnabled(false);

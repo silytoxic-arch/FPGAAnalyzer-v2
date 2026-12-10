@@ -489,7 +489,6 @@ private:
 SourceEditor::SourceEditor(QWidget* parent):QPlainTextEdit(parent) {
     gutter_=new Gutter(this);highlighter_=new HdlHighlighter(document());
     setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
-    viewport()->setCursor(Qt::IBeamCursor);
     connect(this,&QPlainTextEdit::blockCountChanged,this,[this]{setViewportMargins(gutterWidth(),0,0,0);});
     connect(this,&QPlainTextEdit::updateRequest,this,[this](const QRect& r,int dy){if(dy)gutter_->scroll(0,dy);else gutter_->update(0,r.y(),gutter_->width(),r.height());});
     connect(this,&QPlainTextEdit::cursorPositionChanged,this,[this]{highlightLine();});
@@ -779,9 +778,9 @@ QString studioStyleSheet(bool dark) {
         QCheckBox::indicator:unchecked, QTreeView::indicator:unchecked, QTableView::indicator:unchecked { image: url(:/branding/check-unchecked-@theme.png); }
         QCheckBox::indicator:checked, QTreeView::indicator:checked, QTableView::indicator:checked { image: url(:/branding/check-checked-@theme.png); }
         QCheckBox::indicator:indeterminate, QTreeView::indicator:indeterminate, QTableView::indicator:indeterminate { image: url(:/branding/check-partial-@theme.png); }
-        QScrollBar:vertical { background: transparent; width: 7px; margin: 2px 1px; }
-        QScrollBar:horizontal { background: transparent; height: 7px; margin: 1px 2px; }
-        QScrollBar::handle { background: @scrollThumb; border-radius: 3px; min-height: 28px; min-width: 28px; }
+        QScrollBar:vertical { background: transparent; width: 8px; margin: 2px 1px; }
+        QScrollBar:horizontal { background: transparent; height: 8px; margin: 1px 2px; }
+        QScrollBar::handle { background: @scrollThumb; border-radius: 4px; min-height: 28px; min-width: 28px; }
         QScrollBar::handle:hover { background: @secondary; }
         QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
         QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }

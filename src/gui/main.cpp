@@ -2,13 +2,20 @@
 #include <QApplication>
 #include <QCoreApplication>
 #include <QDir>
+#include <QEvent>
 #include <QFont>
 #include <QGuiApplication>
+#include <QHeaderView>
 #include <QIcon>
 #include <QLibraryInfo>
+#include <QLineEdit>
 #include <QLocale>
+#include <QPlainTextEdit>
+#include <QSplitter>
 #include <QStyleFactory>
+#include <QTextEdit>
 #include <QTranslator>
+#include <QWidget>
 #include <exception>
 
 #ifdef _WIN32
@@ -61,6 +68,35 @@ void installWindowsCrashHandlers() {
     });
 }
 
+// Prevents Qt 6 Fusion on Windows from leaving a sticky IDC_IBEAM cursor when
+// moving out of QPlainTextEdit / QLineEdit onto regular widgets or buttons.
+class WindowsCursorGuard final : public QObject {
+public:
+    using QObject::QObject;
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        if (event->type() == QEvent::Enter || event->type() == QEvent::HoverEnter) {
+            if (auto* w = qobject_cast<QWidget*>(watched)) {
+                const bool isTextSurface =
+                    qobject_cast<QLineEdit*>(w) != nullptr ||
+                    qobject_cast<QPlainTextEdit*>(w) != nullptr ||
+                    qobject_cast<QTextEdit*>(w) != nullptr ||
+                    qobject_cast<QPlainTextEdit*>(w->parentWidget()) != nullptr ||
+                    qobject_cast<QTextEdit*>(w->parentWidget()) != nullptr;
+                const bool isResizeHandle =
+                    qobject_cast<QSplitterHandle*>(w) != nullptr ||
+                    qobject_cast<QHeaderView*>(w) != nullptr ||
+                    qobject_cast<QHeaderView*>(w->parentWidget()) != nullptr;
+                if (!isTextSurface && !isResizeHandle &&
+                    (!w->testAttribute(Qt::WA_SetCursor) || w->cursor().shape() == Qt::ArrowCursor)) {
+                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                }
+            }
+        }
+        return QObject::eventFilter(watched, event);
+    }
+};
+
 } // namespace
 #endif
 
@@ -81,6 +117,7 @@ int main(int argc, char* argv[]) {
     uiFont.setStyleStrategy(QFont::PreferAntialias);
     uiFont.setHintingPreference(QFont::PreferVerticalHinting);
     application.setFont(uiFont);
+    application.installEventFilter(new WindowsCursorGuard(&application));
 #endif
     QLocale::setDefault(QLocale(QLocale::Chinese, QLocale::China));
     QTranslator qtTranslator;
