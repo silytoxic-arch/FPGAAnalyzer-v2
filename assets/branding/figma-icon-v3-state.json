@@ -1,0 +1,22 @@
+{
+  "scope": "single-component",
+  "fileKey": "QGY5w6p4GZ4ibG5Ek1oFFT",
+  "pageId": "0:1",
+  "componentId": "23:96",
+  "reviewFrameId": "23:133",
+  "previewInstanceIds": [
+    "24:632", "24:669", "24:706", "24:743", "24:780",
+    "24:817", "24:854", "24:891", "24:928", "24:965"
+  ],
+  "completedSteps": [
+    "discovery",
+    "icon-v3-component",
+    "multi-size-light-dark-review",
+    "visual-refinement",
+    "svg-png-icns-ico-export"
+  ],
+  "svgExport": "hdl-analyzer-icon.svg",
+  "pngExport": "hdl-analyzer-icon-1024.png",
+  "icnsExport": "hdl-analyzer.icns",
+  "icoExport": "hdl-analyzer.ico"
+}
