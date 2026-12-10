@@ -775,7 +775,10 @@ QString studioStyleSheet(bool dark) {
         QTabBar#sourceTabs::tab:selected { color: @accent; background: @surface; border-bottom: 2px solid @accent; font-weight: 600; }
         QTabBar#sourceTabs::tab:hover:!selected { background: @subtle; color: @ink; }
         QCheckBox { spacing: 9px; padding: 6px 0; }
-        QCheckBox::indicator { width: 16px; height: 16px; }
+        QCheckBox::indicator, QTreeView::indicator, QTableView::indicator { width: 16px; height: 16px; background: transparent; border: none; }
+        QCheckBox::indicator:unchecked, QTreeView::indicator:unchecked, QTableView::indicator:unchecked { image: url(:/branding/check-unchecked-@theme.png); }
+        QCheckBox::indicator:checked, QTreeView::indicator:checked, QTableView::indicator:checked { image: url(:/branding/check-checked-@theme.png); }
+        QCheckBox::indicator:indeterminate, QTreeView::indicator:indeterminate, QTableView::indicator:indeterminate { image: url(:/branding/check-partial-@theme.png); }
         QScrollBar:vertical { background: transparent; width: 7px; margin: 2px 1px; }
         QScrollBar:horizontal { background: transparent; height: 7px; margin: 1px 2px; }
         QScrollBar::handle { background: @scrollThumb; border-radius: 3px; min-height: 28px; min-width: 28px; }
