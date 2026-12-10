@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -162,21 +163,36 @@ void filterViolations(AnalysisResult& result, std::span<const core::SourceFile* 
         std::vector<Line> lines;
         std::vector<std::size_t> fileDirectiveLines;
     };
+    std::unordered_map<std::string, const core::SourceFile*> sourceByNormPath;
+    sourceByNormPath.reserve(sources.size() * 2 + 1);
+    for (const auto* candidate : sources) {
+        sourceByNormPath.emplace(core::pathToGenericUtf8(candidate->path().lexically_normal()), candidate);
+    }
     std::unordered_map<const core::SourceFile*, WaiverSource> waiverSources;
+    std::filesystem::path lastViolationPath;
+    const core::SourceFile* lastMatchedSource = nullptr;
+    bool hasLastLookup = false;
     const auto suppressed = [&](const Violation& violation) {
         if (globallyDisabled(violation.ruleId, options)) return true;
-        const auto source = std::ranges::find_if(sources, [&](const core::SourceFile* candidate) {
-            return candidate->path().lexically_normal() == violation.file.lexically_normal();
-        });
-        if (source == sources.end()) return false;
-        auto cached = waiverSources.find(*source);
+        const core::SourceFile* matched = nullptr;
+        if (hasLastLookup && violation.file == lastViolationPath) {
+            matched = lastMatchedSource;
+        } else {
+            const auto it = sourceByNormPath.find(core::pathToGenericUtf8(violation.file.lexically_normal()));
+            matched = (it == sourceByNormPath.end()) ? nullptr : it->second;
+            lastViolationPath = violation.file;
+            lastMatchedSource = matched;
+            hasLastLookup = true;
+        }
+        if (!matched) return false;
+        auto cached = waiverSources.find(matched);
         if (cached == waiverSources.end()) {
             WaiverSource entry;
-            entry.lines = splitLines((*source)->content());
+            entry.lines = splitLines(matched->content());
             for (std::size_t i = 0; i < entry.lines.size(); ++i)
                 if (entry.lines[i].text.find("fpga-lint-disable-file") != std::string::npos)
                     entry.fileDirectiveLines.push_back(i);
-            cached = waiverSources.emplace(*source, std::move(entry)).first;
+            cached = waiverSources.emplace(matched, std::move(entry)).first;
         }
         const auto& lines = cached->second.lines;
         if (std::ranges::any_of(cached->second.fileDirectiveLines, [&](std::size_t line) {
@@ -1271,10 +1287,14 @@ std::vector<std::optional<parser::FrontendPreprocessorResult>> prepareFrontendIn
 void filterCommentedCodeViolations(AnalysisResult& result,
                                    std::span<const core::SourceFile> sources) {
     if (result.violations.empty() || sources.empty()) return;
-    std::map<std::filesystem::path, std::vector<SourceLineKind>> masks;
+    std::unordered_map<std::string, std::vector<SourceLineKind>> masks;
+    masks.reserve(sources.size() * 2 + 1);
     for (const auto& source : sources) {
-        masks.emplace(source.path().lexically_normal(), classifySourceLines(source));
+        masks.emplace(core::pathToGenericUtf8(source.path().lexically_normal()), classifySourceLines(source));
     }
+    std::filesystem::path lastFile;
+    const std::vector<SourceLineKind>* lastMask = nullptr;
+    bool hasLast = false;
     std::erase_if(result.violations, [&](const Violation& v) {
         if (v.line == 0 || v.file.empty()) return false;
         // File-level / comment-syntax / comment-ratio / genuine synthesis-pragma rules stay intact.
@@ -1285,10 +1305,19 @@ void filterCommentedCodeViolations(AnalysisResult& result,
             v.ruleId == "GJB10157.12.1") {
             return false;
         }
-        const auto it = masks.find(v.file.lexically_normal());
-        if (it == masks.end()) return false;
+        const std::vector<SourceLineKind>* mask = nullptr;
+        if (hasLast && v.file == lastFile) {
+            mask = lastMask;
+        } else {
+            const auto it = masks.find(core::pathToGenericUtf8(v.file.lexically_normal()));
+            mask = (it == masks.end()) ? nullptr : &it->second;
+            lastFile = v.file;
+            lastMask = mask;
+            hasLast = true;
+        }
+        if (!mask) return false;
         const std::size_t idx = v.line - 1;
-        return idx < it->second.size() && it->second[idx] == SourceLineKind::CommentedCodeOnly;
+        return idx < mask->size() && (*mask)[idx] == SourceLineKind::CommentedCodeOnly;
     });
 }
 
@@ -1665,6 +1694,11 @@ AnalysisResult Analyzer::analyzePaths(const std::vector<std::filesystem::path>& 
 }
 
 AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sources) const {
+    using Clock = std::chrono::steady_clock;
+    const auto elapsedMs = [](Clock::time_point start, Clock::time_point end) {
+        return std::chrono::duration<double, std::milli>(end - start).count();
+    };
+    const auto tTotalStart = Clock::now();
     parser::ParseCacheScope parseCache;
     AnalysisResult combined;
     combined.severityOverrides = options_.severityOverrides;
@@ -1672,10 +1706,27 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
     combined.verilogKeywordPolicy = options_.verilogKeywordPolicy;
     combined.powerOnPolicy = options_.powerOnPolicy;
     combined.standardId = options_.standardId;
+    const auto tPreprocStart = Clock::now();
     const auto frontendInputs=prepareFrontendInputs(sources,options_);
+    const auto tPreprocEnd = Clock::now();
+    combined.timings.preprocessMs = elapsedMs(tPreprocStart, tPreprocEnd);
     std::vector<const parser::FrontendPreprocessorResult*> frontendViews;
     frontendViews.reserve(sources.size());
-    for(const auto& input:frontendInputs) frontendViews.push_back(input ? &*input : nullptr);
+    {
+        std::set<std::string> seenIncludes;
+        for (const auto& input : frontendInputs) {
+            frontendViews.push_back(input ? &*input : nullptr);
+            if (input) {
+                for (const auto& incSrc : input->includedSources) {
+                    const auto norm = incSrc.path().lexically_normal();
+                    const auto key = core::pathToGenericUtf8(norm);
+                    if (!key.empty() && seenIncludes.insert(key).second) {
+                        combined.resolvedIncludes.push_back(norm);
+                    }
+                }
+            }
+        }
+    }
     std::vector<parser::DesignUnitInfo> sourceBoundStructure;
     std::vector<core::SourceFile> preprocessedVhdlSources;
     struct PerFileWork {
@@ -1685,13 +1736,13 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
         bool cacheHit{false};
         bool cacheMiss{false};
     };
+    const auto tParseStart = Clock::now();
     const auto runOneFile = [&](std::size_t index, PerFileWork& slot) {
         const auto& source = sources[index];
-        const bool canCache = options_.enableIncrementalCache && !options_.countOnly &&
-            (!frontendViews[index] || frontendViews[index]->includedSources.empty());
+        const bool canCache = options_.enableIncrementalCache && !options_.countOnly;
         std::uint64_t cacheKey = 0;
         if (canCache) {
-            cacheKey = computeFileCacheKey(source, options_);
+            cacheKey = computeFileCacheKey(source, options_, frontendViews[index], index);
             if (auto cached = IncrementalAnalysisCache::global().lookup(source.path(), cacheKey)) {
                 slot.result = std::move(cached->result);
                 slot.bound = std::move(cached->bound);
@@ -1769,7 +1820,11 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
             preprocessedVhdlSources.push_back(std::move(*perFile[index].preprocessedVhdl));
         }
     }
-    if (options_.countOnly) return combined;
+    combined.timings.parseAndFileRulesMs = elapsedMs(tParseStart, Clock::now());
+    if (options_.countOnly) {
+        combined.timings.totalMs = elapsedMs(tTotalStart, Clock::now());
+        return combined;
+    }
     for (const auto& source : preprocessedVhdlSources) {
         for (auto& timing : parser::extractTimingInfo(source)) {
             mergeTimingInfo(combined, std::move(timing));
@@ -1806,12 +1861,16 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
     applySeverityOverrides(combined, options_);
     const auto waiverViews=waiverInputViews(sources,frontendViews);
     filterViolations(combined,waiverViews,options_);
+    const auto tStdStart = Clock::now();
     applyStandardProfile(combined,sources,options_,frontendViews,std::move(boundProject.structure));
+    combined.timings.standardRulesMs = elapsedMs(tStdStart, Clock::now());
     if (options_.standardId.empty()) {
         populateGenericVisualSummaries(sources, projectConstraintsPtr, combined);
     }
     if (options_.enableYosysBackend) {
+        const auto tYosysStart = Clock::now();
         const auto yosysReport = runYosysNetlistEnhancement(sources, options_, combined);
+        combined.timings.yosysMs = elapsedMs(tYosysStart, Clock::now());
         combined.yosysBackendExecuted = yosysReport.executed;
         combined.yosysBackendStatus = yosysReport.statusMessage;
     }
@@ -1821,6 +1880,7 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
         return std::tie(a.file, a.line, a.column, a.ruleId) <
                std::tie(b.file, b.line, b.column, b.ruleId);
     });
+    combined.timings.totalMs = elapsedMs(tTotalStart, Clock::now());
     return combined;
 }
 

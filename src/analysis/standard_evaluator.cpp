@@ -438,10 +438,15 @@ bool nativeVerilogResetName(std::string_view name) {
 }
 
 const StandardRuleEntry* inventoryEntry(std::string_view clauseId) {
-    const auto found = std::ranges::find_if(standardRuleInventory(), [&](const auto& entry) {
-        return entry.clauseId == clauseId;
-    });
-    return found == standardRuleInventory().end() ? nullptr : &*found;
+    static const std::unordered_map<std::string_view, const StandardRuleEntry*> kByClause = [] {
+        std::unordered_map<std::string_view, const StandardRuleEntry*> m;
+        const auto inv = standardRuleInventory();
+        m.reserve(inv.size() * 2);
+        for (const auto& entry : inv) m.emplace(entry.clauseId, &entry);
+        return m;
+    }();
+    const auto found = kByClause.find(clauseId);
+    return found == kByClause.end() ? nullptr : found->second;
 }
 
 void emit(AnalysisResult& result, std::string_view clauseId,
@@ -6497,27 +6502,27 @@ static void evaluateStandardProfile(AnalysisResult& result,
 
     if (parallelizeVerilogPasses) {
         std::array<std::vector<Violation>, 4> passViolations;
-        auto runGroup = [&](std::size_t slot, auto fn) {
+        auto runGroup = [&](std::size_t slot, bool needsStructure, auto fn) {
             parser::ParseCacheScope workerParseCache;
             StandardEvalCacheScope workerEvalCache;
             AnalysisResult local;
-            local.structure = result.structure;
+            if (needsStructure) local.structure = result.structure;
             fn(local);
             passViolations[slot] = std::move(local.violations);
         };
         std::thread t0([&] {
-            runGroup(0, [&](AnalysisResult& r) {
+            runGroup(0, true, [&](AnalysisResult& r) {
                 checkExpandedClockAndResetRules(r, sources, options, frontendBySource);
             });
         });
         std::thread t1([&] {
-            runGroup(1, [&](AnalysisResult& r) {
+            runGroup(1, true, [&](AnalysisResult& r) {
                 checkExpandedControlAndSubprogramRules(r, sources, options, frontendBySource);
                 checkExpandedPortAndTopRules(r, sources, options, frontendBySource);
             });
         });
         std::thread t2([&] {
-            runGroup(2, [&](AnalysisResult& r) {
+            runGroup(2, false, [&](AnalysisResult& r) {
                 checkNativeVerilogAssignmentWidths(r, sources, options, frontendBySource);
                 checkNativeVerilogCaseFallback(r, sources, options, frontendBySource);
                 checkNativeVerilogCaseOverlap(r, sources, options, frontendBySource);
@@ -6526,7 +6531,7 @@ static void evaluateStandardProfile(AnalysisResult& result,
                 checkNativeVerilogVectorLogical(r, sources, options, frontendBySource);
             });
         });
-        runGroup(3, [&](AnalysisResult& r) {
+        runGroup(3, true, [&](AnalysisResult& r) {
             checkNativeVerilogParameterReuse(r, sources, options, frontendBySource);
             checkNativeVerilogLineLength(r, sources, options, frontendBySource);
             checkNativeVerilogCommentRatio(r, sources, options, frontendBySource);
@@ -6616,8 +6621,10 @@ static void evaluateStandardProfile(AnalysisResult& result,
             " does not apply to the provided HDL language.");
     }
 
-    const auto original = result.violations;
+    auto original = std::move(result.violations);
+    result.violations.clear();
     std::vector<Violation> standardized;
+    standardized.reserve(original.size());
     for (const auto& violation : original) {
         bool mapped = false;
         for (const auto& mapping : Mappings) {
@@ -6681,8 +6688,8 @@ static void evaluateStandardProfile(AnalysisResult& result,
             else standardized.push_back(violation);
         }
     }
-    for (const auto& violation : result.violations) {
-        if (violation.ruleId.starts_with("GJB")) standardized.push_back(violation);
+    for (auto& violation : original) {
+        if (violation.ruleId.starts_with("GJB")) standardized.push_back(std::move(violation));
     }
     result.violations = std::move(standardized);
     const auto displayKey=[](const auto& value) {

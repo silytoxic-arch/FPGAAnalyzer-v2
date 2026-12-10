@@ -18,6 +18,7 @@
 #include <set>
 #include <sstream>
 #include <string_view>
+#include <unordered_map>
 
 namespace fpga::report {
 using analysis::lineStatisticsLanguageName;
@@ -35,38 +36,66 @@ std::string statisticsPath(const std::filesystem::path& path) {
     return core::pathToGenericUtf8(path);
 }
 void jsonString(std::ostream& output, std::string_view text) {
-    output << '"';
-    for (const unsigned char character : text) {
+    output.put('"');
+    std::size_t spanStart = 0;
+    const std::size_t n = text.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        const unsigned char character = static_cast<unsigned char>(text[i]);
+        const char* escaped = nullptr;
         switch (character) {
-        case '"': output << "\\\""; break;
-        case '\\': output << "\\\\"; break;
-        case '\b': output << "\\b"; break;
-        case '\f': output << "\\f"; break;
-        case '\n': output << "\\n"; break;
-        case '\r': output << "\\r"; break;
-        case '\t': output << "\\t"; break;
-        default:
-            if (character < 0x20) {
-                constexpr char digits[] = "0123456789abcdef";
-                output << "\\u00" << digits[character >> 4] << digits[character & 0x0f];
-            } else {
-                output << static_cast<char>(character);
+        case '"': escaped = "\\\""; break;
+        case '\\': escaped = "\\\\"; break;
+        case '\b': escaped = "\\b"; break;
+        case '\f': escaped = "\\f"; break;
+        case '\n': escaped = "\\n"; break;
+        case '\r': escaped = "\\r"; break;
+        case '\t': escaped = "\\t"; break;
+        default: break;
+        }
+        if (escaped || character < 0x20) {
+            if (i > spanStart) {
+                output.write(text.data() + spanStart, static_cast<std::streamsize>(i - spanStart));
             }
+            if (escaped) {
+                output.write(escaped, 2);
+            } else {
+                constexpr char digits[] = "0123456789abcdef";
+                char ubuf[6]{'\\', 'u', '0', '0', digits[character >> 4], digits[character & 0x0f]};
+                output.write(ubuf, 6);
+            }
+            spanStart = i + 1;
         }
     }
-    output << '"';
+    if (n > spanStart) {
+        output.write(text.data() + spanStart, static_cast<std::streamsize>(n - spanStart));
+    }
+    output.put('"');
 }
 
 void htmlText(std::ostream& output, std::string_view text) {
-    for (const char character : text) {
-        switch (character) {
-        case '&': output << "&amp;"; break;
-        case '<': output << "&lt;"; break;
-        case '>': output << "&gt;"; break;
-        case '"': output << "&quot;"; break;
-        case '\'': output << "&#39;"; break;
-        default: output << character;
+    std::size_t spanStart = 0;
+    const std::size_t n = text.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        const char* escaped = nullptr;
+        std::streamsize escLen = 0;
+        switch (text[i]) {
+        case '&': escaped = "&amp;"; escLen = 5; break;
+        case '<': escaped = "&lt;"; escLen = 4; break;
+        case '>': escaped = "&gt;"; escLen = 4; break;
+        case '"': escaped = "&quot;"; escLen = 6; break;
+        case '\'': escaped = "&#39;"; escLen = 5; break;
+        default: break;
         }
+        if (escaped) {
+            if (i > spanStart) {
+                output.write(text.data() + spanStart, static_cast<std::streamsize>(i - spanStart));
+            }
+            output.write(escaped, escLen);
+            spanStart = i + 1;
+        }
+    }
+    if (n > spanStart) {
+        output.write(text.data() + spanStart, static_cast<std::streamsize>(n - spanStart));
     }
 }
 
@@ -455,7 +484,18 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
            << cdcSynchronizerCount << ",\"suppressedViolations\":"
            << result.suppressedViolations << ",\"waivedViolations\":"
            << result.waivedViolations.size() << ",\"baselinedViolations\":"
-           << result.baselinedViolations << ",\"severityCounts\":{\"critical\":"
+           << result.baselinedViolations;
+    {
+        std::ostringstream tBuf;
+        tBuf << std::fixed << std::setprecision(2)
+             << ",\"timingsMs\":{\"preprocess\":" << result.timings.preprocessMs
+             << ",\"parseAndFileRules\":" << result.timings.parseAndFileRulesMs
+             << ",\"standardRules\":" << result.timings.standardRulesMs
+             << ",\"yosys\":" << result.timings.yosysMs
+             << ",\"total\":" << result.timings.totalMs << '}';
+        output << tBuf.str();
+    }
+    output << ",\"severityCounts\":{\"critical\":"
            << violationSummary.critical << ",\"error\":" << violationSummary.error
            << ",\"warning\":" << violationSummary.warning << ",\"info\":"
            << violationSummary.info;
@@ -713,19 +753,32 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
         output << "]}";
     }
     output << "]},\"violations\":[";
-    for (std::size_t i = 0; i < result.violations.size(); ++i) {
-        if (i) output << ',';
-        const auto& violation = result.violations[i];
-        output << "{\"ruleId\":"; jsonString(output, reportedRuleId(violation.ruleId));
-        output << ",\"severity\":"; jsonString(output, analysis::severityName(violation.severity));
-        output << ",\"message\":"; jsonString(output, violation.message);
-        output << ",\"description\":"; jsonString(output, violation.description);
-        output << ",\"recommendation\":"; jsonString(output, violation.recommendation);
-        output << ",\"file\":"; jsonString(output, core::pathToGenericUtf8(violation.file));
-        output << ",\"line\":" << violation.line << ",\"column\":" << violation.column;
-        if (violation.module) { output << ",\"designUnit\":"; jsonString(output, *violation.module); }
-        if (violation.signal) { output << ",\"signal\":"; jsonString(output, *violation.signal); }
-        output << '}';
+    {
+        std::unordered_map<std::string, std::string> ruleIdCache;
+        ruleIdCache.reserve(64);
+        std::map<std::filesystem::path, std::string> filePathCache;
+        for (std::size_t i = 0; i < result.violations.size(); ++i) {
+            if (i) output.put(',');
+            const auto& violation = result.violations[i];
+            auto rIt = ruleIdCache.find(violation.ruleId);
+            if (rIt == ruleIdCache.end()) {
+                rIt = ruleIdCache.emplace(violation.ruleId, reportedRuleId(violation.ruleId)).first;
+            }
+            auto fIt = filePathCache.find(violation.file);
+            if (fIt == filePathCache.end()) {
+                fIt = filePathCache.emplace(violation.file, core::pathToGenericUtf8(violation.file)).first;
+            }
+            output << "{\"ruleId\":"; jsonString(output, rIt->second);
+            output << ",\"severity\":"; jsonString(output, analysis::severityName(violation.severity));
+            output << ",\"message\":"; jsonString(output, violation.message);
+            output << ",\"description\":"; jsonString(output, violation.description);
+            output << ",\"recommendation\":"; jsonString(output, violation.recommendation);
+            output << ",\"file\":"; jsonString(output, fIt->second);
+            output << ",\"line\":" << violation.line << ",\"column\":" << violation.column;
+            if (violation.module) { output << ",\"designUnit\":"; jsonString(output, *violation.module); }
+            if (violation.signal) { output << ",\"signal\":"; jsonString(output, *violation.signal); }
+            output.put('}');
+        }
     }
     output << "],\"waivedViolations\":[";
     for (std::size_t i = 0; i < result.waivedViolations.size(); ++i) {

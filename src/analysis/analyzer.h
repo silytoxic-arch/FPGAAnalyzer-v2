@@ -108,9 +108,19 @@ struct AnalysisOptions {
     std::optional<std::filesystem::path> yosysPath;
 };
 
+struct AnalysisTimingStats {
+    double preprocessMs{0.0};
+    double parseAndFileRulesMs{0.0};
+    double standardRulesMs{0.0};
+    double yosysMs{0.0};
+    double totalMs{0.0};
+};
+
 struct AnalysisResult {
     std::vector<core::SourceFile> sourceSnapshots;
+    std::vector<std::filesystem::path> resolvedIncludes;
     LineStatistics lineStatistics;
+    AnalysisTimingStats timings;
     std::size_t filesAnalyzed{0};
     std::size_t designUnits{0};
     std::vector<parser::DesignUnitInfo> structure;

@@ -4,6 +4,7 @@
 #include <array>
 #include <cctype>
 #include <string>
+#include <unordered_map>
 
 namespace fpga::analysis {
 namespace {
@@ -81,6 +82,59 @@ std::string normalized(std::string_view value) {
     return result;
 }
 
+// One-time read-only O(1) index over all 222 GJB rules (eliminates repeated
+// linear scans and per-entry normalized() heap allocations on hot paths).
+struct StandardRuleLookupIndex {
+    std::unordered_map<std::string_view, const StandardRuleEntry*> inventoryByClause;
+    std::unordered_map<std::string_view, std::string_view> publicIdByClause;
+    std::unordered_map<std::string_view, const StandardRuleDetail*> detailByExactClause;
+    std::unordered_map<std::string, const StandardRuleDetail*> detailByNormClause;
+    std::unordered_map<std::string, const StandardRuleDetail*> detailByUniqueNormPublicId;
+    std::unordered_map<std::string, const StandardRuleDetail*> detailByProfileAndNormKey;
+
+    StandardRuleLookupIndex() {
+        inventoryByClause.reserve(Inventory.size() * 2);
+        publicIdByClause.reserve(PublicIds.size() * 2);
+        detailByExactClause.reserve(Details.size() * 2);
+        detailByNormClause.reserve(Details.size() * 2);
+        detailByUniqueNormPublicId.reserve(PublicIds.size() * 2);
+        detailByProfileAndNormKey.reserve(Inventory.size() * 4);
+
+        for (const auto& entry : Inventory) {
+            inventoryByClause.emplace(entry.clauseId, &entry);
+        }
+        for (const auto& pub : PublicIds) {
+            publicIdByClause.emplace(pub.clauseId, pub.publicId);
+        }
+        for (const auto& detail : Details) {
+            detailByExactClause.emplace(detail.clauseId, &detail);
+            detailByNormClause.emplace(normalized(detail.clauseId), &detail);
+            const auto pubIt = publicIdByClause.find(detail.clauseId);
+            const std::string_view disp = (pubIt != publicIdByClause.end()) ? pubIt->second : detail.clauseId;
+            const auto normDisp = normalized(disp);
+            auto [it, inserted] = detailByUniqueNormPublicId.emplace(normDisp, &detail);
+            if (!inserted) {
+                // Ambiguous across profiles (e.g. R-2-1 exists in both GJB10157 & GJB9765)
+                it->second = nullptr;
+            }
+        }
+        for (const auto& entry : Inventory) {
+            const auto detIt = detailByExactClause.find(entry.clauseId);
+            if (detIt == detailByExactClause.end()) continue;
+            const std::string prefix = std::string(entry.standardId) + "|";
+            detailByProfileAndNormKey.emplace(prefix + normalized(entry.clauseId), detIt->second);
+            const auto pubIt = publicIdByClause.find(entry.clauseId);
+            const std::string_view disp = (pubIt != publicIdByClause.end()) ? pubIt->second : entry.clauseId;
+            detailByProfileAndNormKey.emplace(prefix + normalized(disp), detIt->second);
+        }
+    }
+};
+
+const StandardRuleLookupIndex& ruleIndex() {
+    static const StandardRuleLookupIndex index;
+    return index;
+}
+
 } // namespace
 
 std::span<const StandardProfile> standardProfiles() noexcept { return Profiles; }
@@ -98,10 +152,10 @@ std::optional<StandardProfile> findStandardProfile(std::string_view id) noexcept
 std::span<const StandardRuleEntry> standardRuleInventory() noexcept { return Inventory; }
 
 std::optional<StandardRuleEntry> findStandardRule(std::string_view clauseId) noexcept {
-    const auto it = std::find_if(Inventory.begin(), Inventory.end(),
-        [&](const auto& entry) { return entry.clauseId == clauseId; });
-    if (it == Inventory.end()) return std::nullopt;
-    return *it;
+    const auto& idx = ruleIndex();
+    const auto it = idx.inventoryByClause.find(clauseId);
+    if (it == idx.inventoryByClause.end()) return std::nullopt;
+    return *it->second;
 }
 
 std::span<const StandardRuleDetail> standardRuleDetails() noexcept { return Details; }
@@ -191,10 +245,9 @@ findStandardRuleCodeSnippets(std::string_view clauseId) noexcept {
 }
 
 std::string standardRuleDisplayId(std::string_view clauseId) {
-    const auto official = std::find_if(PublicIds.begin(), PublicIds.end(),
-        [&](const auto& entry) { return entry.clauseId == clauseId; });
-    if (official != PublicIds.end()) return std::string(official->publicId);
-
+    const auto& idx = ruleIndex();
+    const auto it = idx.publicIdByClause.find(clauseId);
+    if (it != idx.publicIdByClause.end()) return std::string(it->second);
     return std::string(clauseId);
 }
 
@@ -216,60 +269,53 @@ const std::vector<StandardRuleExample>& standardRuleExamples() {
 }
 
 const StandardRuleExample* findStandardRuleExample(std::string_view clauseId) noexcept {
-    const auto key = normalized(clauseId);
-    const auto& examples = standardRuleExamples();
-    if (const auto exact = std::find_if(examples.begin(), examples.end(), [&](const auto& example) {
-            return normalized(example.clauseId) == key;
-        }); exact != examples.end()) return &*exact;
-    const StandardRuleExample* match = nullptr;
-    for (const auto& example : examples) {
-        if (normalized(standardRuleDisplayId(example.clauseId)) != key) continue;
-        if (match) return nullptr; // Public IDs are profile-local and may be ambiguous globally.
-        match = &example;
-    }
-    return match;
+    const auto detail = findStandardRuleDetail(clauseId);
+    if (!detail) return nullptr;
+    static const std::unordered_map<std::string_view, const StandardRuleExample*> byClause = [] {
+        std::unordered_map<std::string_view, const StandardRuleExample*> m;
+        const auto& examples = standardRuleExamples();
+        m.reserve(examples.size() * 2);
+        for (const auto& ex : examples) m.emplace(ex.clauseId, &ex);
+        return m;
+    }();
+    const auto it = byClause.find(detail->clauseId);
+    return it == byClause.end() ? nullptr : it->second;
 }
 
 std::optional<StandardRuleDetail> findStandardRuleDetail(std::string_view clauseId) noexcept {
-    const auto key = normalized(clauseId);
-    if (const auto exact = std::find_if(Details.begin(), Details.end(), [&](const auto& detail) {
-            return normalized(detail.clauseId) == key;
-        }); exact != Details.end()) return *exact;
-    const StandardRuleDetail* match = nullptr;
-    for (const auto& detail : Details) {
-        if (normalized(standardRuleDisplayId(detail.clauseId)) != key) continue;
-        if (match) return std::nullopt; // Require a profile when the public ID is reused.
-        match = &detail;
+    const auto& idx = ruleIndex();
+    // Fast zero-allocation O(1) hit for canonical clause IDs (hot path)
+    if (const auto exact = idx.detailByExactClause.find(clauseId);
+        exact != idx.detailByExactClause.end()) {
+        return *exact->second;
     }
-    return match ? std::optional<StandardRuleDetail>{*match} : std::nullopt;
+    const auto key = normalized(clauseId);
+    if (const auto normExact = idx.detailByNormClause.find(key);
+        normExact != idx.detailByNormClause.end()) {
+        return *normExact->second;
+    }
+    if (const auto pub = idx.detailByUniqueNormPublicId.find(key);
+        pub != idx.detailByUniqueNormPublicId.end() && pub->second != nullptr) {
+        return *pub->second;
+    }
+    return std::nullopt;
 }
 
 std::optional<StandardRuleDetail> findStandardRuleDetail(
     std::string_view standardId, std::string_view ruleId) noexcept {
     const auto profile = findStandardProfile(standardId);
     if (!profile) return std::nullopt;
-    const auto key = normalized(ruleId);
-    for (const auto& entry : Inventory) {
-        if (entry.standardId != profile->id) continue;
-        if (normalized(entry.clauseId) != key &&
-            normalized(standardRuleDisplayId(entry.clauseId)) != key) continue;
-        const auto detail = std::find_if(Details.begin(), Details.end(), [&](const auto& candidate) {
-            return candidate.clauseId == entry.clauseId;
-        });
-        return detail == Details.end() ? std::nullopt : std::optional<StandardRuleDetail>{*detail};
-    }
-    return std::nullopt;
+    const auto& idx = ruleIndex();
+    const std::string composite = std::string(profile->id) + "|" + normalized(ruleId);
+    const auto it = idx.detailByProfileAndNormKey.find(composite);
+    return it == idx.detailByProfileAndNormKey.end() ? std::nullopt : std::optional<StandardRuleDetail>{*it->second};
 }
 
 const StandardRuleExample* findStandardRuleExample(
     std::string_view standardId, std::string_view ruleId) noexcept {
     const auto detail = findStandardRuleDetail(standardId, ruleId);
     if (!detail) return nullptr;
-    const auto& examples = standardRuleExamples();
-    const auto found = std::find_if(examples.begin(), examples.end(), [&](const auto& example) {
-        return example.clauseId == detail->clauseId;
-    });
-    return found == examples.end() ? nullptr : &*found;
+    return findStandardRuleExample(detail->clauseId);
 }
 
 std::span<const StandardRuleBinding> standardRuleBindings() noexcept { return Bindings; }

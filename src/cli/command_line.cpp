@@ -673,7 +673,8 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
     }
 
     std::optional<std::uint64_t> diskCacheFingerprint;
-    const bool useDiskCache = cacheDirPath.has_value() && !writeBaselinePath && !fixDryRun && !fixApply;
+    const bool useDiskCache = cacheDirPath.has_value() && !writeBaselinePath &&
+                              !fixDryRun && !fixApply && !exportHierarchyXmlPath;
     if (useDiskCache) {
         diskCacheFingerprint = analysis::computeProjectDiskFingerprint(
             inputs, analysisOptions, format, failOn, failOnRegression, baselinePath, compareReportPath);
@@ -815,7 +816,7 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
     }
     if (renderTarget == &bufferedReport && exitCode != 2) {
         analysis::saveDiskReportCache(*cacheDirPath, *diskCacheFingerprint, format,
-            {exitCode, bufferedReport.str()});
+            {exitCode, bufferedReport.str(), analysis::buildDiskCacheDependencies(result.resolvedIncludes)});
     }
     return exitCode;
 }

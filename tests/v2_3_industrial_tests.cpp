@@ -1,5 +1,7 @@
+#include "analysis/analysis_cache.h"
 #include "analysis/analyzer.h"
 #include "analysis/ruleset_io.h"
+#include "core/platform_path.h"
 #include "analysis/standard_profiles.h"
 #include "analysis/yosys_backend.h"
 #include "cli/command_line.h"
@@ -429,6 +431,260 @@ void testIncludeMacroAndAttributeFsmCaseWidth(const std::filesystem::path& dir) 
     check(!anyR11_3, "GJB10157.9.2.3 resolves 8-bit FSM state width with `include macros, attributes, and localparam in parameterized modules");
 }
 
+void testCacheCorrectnessAndIntegrityP1(const std::filesystem::path& dir) {
+    const auto runCli = [](std::initializer_list<std::string> args, std::ostream& out, std::ostream& err) {
+        std::vector<std::string> owned(args);
+        std::vector<std::string_view> views;
+        views.reserve(owned.size());
+        for (const auto& s : owned) views.emplace_back(s);
+        return fpga::cli::run(views, out, err);
+    };
+
+    // P1-1: Same-directory `include "local.vh"` + nested include must invalidate disk cache
+    {
+        const auto incDir = dir / "p1_inc";
+        const auto cacheDir = dir / "p1_inc_cache";
+        std::filesystem::create_directories(incDir);
+        const auto nestedVh = incDir / "nested.vh";
+        const auto localVh = incDir / "local.vh";
+        const auto probeV = incDir / "probe.v";
+        writeFile(nestedVh, "`define VAL_INIT 1'b0\n");
+        writeFile(localVh, "`include \"nested.vh\"\n`define DRV_VAL `VAL_INIT\n");
+        writeFile(probeV,
+            "module probe(input wire clk, output reg y);\n"
+            "  `include \"local.vh\"\n"
+            "  always @(posedge clk) y <= `DRV_VAL;\n"
+            "endmodule\n");
+
+        std::ostringstream out1, err1;
+        const int rc1 = runCli({
+            "--standard", "gjb10157", "--format", "json",
+            "--fail-on", "none", "--cache-dir", fpga::core::pathToUtf8(cacheDir),
+            fpga::core::pathToUtf8(probeV)
+        }, out1, err1);
+        check(rc1 == 0, "P1-1 initial cached CLI run succeeds");
+        check(out1.str().find("\"ruleId\":\"R-10-2\",\"severity\":") == std::string::npos,
+              "P1-1 initial run has 0 R-10-2 violations");
+
+        // Modify nested same-directory header to trigger width mismatch (1-bit <= 8-bit)
+        writeFile(nestedVh, "`define VAL_INIT 8'hff\n");
+        std::ostringstream out2, err2;
+        const int rc2 = runCli({
+            "--standard", "gjb10157", "--format", "json",
+            "--fail-on", "none", "--cache-dir", fpga::core::pathToUtf8(cacheDir),
+            fpga::core::pathToUtf8(probeV)
+        }, out2, err2);
+        check(rc2 == 0, "P1-1 second CLI run after nested same-dir include edit succeeds");
+        check(out2.str().find("\"ruleId\":\"R-10-2\",\"severity\":") != std::string::npos,
+              "P1-1 editing nested same-dir include invalidates disk cache and reports R-10-2");
+    }
+
+    // P1-1b: Higher-priority CWD shadow header must invalidate disk cache (matching vendorpp CWD -> parent -> -I order)
+    {
+        const auto shadowBase = dir / "p1_shadow";
+        const auto srcDir = shadowBase / "src";
+        const auto runCwd = shadowBase / "run_cwd";
+        const auto cacheDir = shadowBase / "cache";
+        std::filesystem::create_directories(srcDir);
+        std::filesystem::create_directories(runCwd);
+
+        const auto srcLocalVh = srcDir / "local.vh";
+        const auto srcProbeV = srcDir / "probe.v";
+        const auto cwdShadowVh = runCwd / "local.vh";
+        writeFile(srcLocalVh, "`define DRV_VAL 8'hff\n");
+        writeFile(srcProbeV,
+            "module probe(input wire clk, output reg y);\n"
+            "  `include \"local.vh\"\n"
+            "  always @(posedge clk) y <= `DRV_VAL;\n"
+            "endmodule\n");
+
+        const auto savedCwd = std::filesystem::current_path();
+        struct CwdGuard {
+            std::filesystem::path prev;
+            ~CwdGuard() {
+                std::error_code ec;
+                std::filesystem::current_path(prev, ec);
+            }
+        } cwdGuard{savedCwd};
+        std::filesystem::current_path(runCwd);
+
+        // 1. Prime cache: no local.vh in CWD -> resolves src/local.vh (8'hff -> R-10-2)
+        std::ostringstream out1, err1;
+        const int rc1 = runCli({
+            "--standard", "gjb10157", "--format", "json",
+            "--fail-on", "none", "--cache-dir", fpga::core::pathToUtf8(cacheDir),
+            fpga::core::pathToUtf8(srcProbeV)
+        }, out1, err1);
+        check(rc1 == 0 && out1.str().find("\"ruleId\":\"R-10-2\",\"severity\":") != std::string::npos,
+              "P1-1b initial cached run resolves src/local.vh and reports R-10-2");
+
+        // 2. Create higher-priority same-name header in CWD -> must invalidate cache and drop R-10-2
+        writeFile(cwdShadowVh, "`define DRV_VAL 1'b0\n");
+        std::ostringstream out2, err2;
+        const int rc2 = runCli({
+            "--standard", "gjb10157", "--format", "json",
+            "--fail-on", "none", "--cache-dir", fpga::core::pathToUtf8(cacheDir),
+            fpga::core::pathToUtf8(srcProbeV)
+        }, out2, err2);
+        check(rc2 == 0 && out2.str().find("\"ruleId\":\"R-10-2\",\"severity\":") == std::string::npos,
+              "P1-1b adding higher-priority CWD shadow header invalidates disk cache and clears R-10-2");
+
+        // 3. Remove CWD shadow header -> reverts cleanly to src/local.vh and reports R-10-2 again
+        std::error_code rmEc;
+        std::filesystem::remove(cwdShadowVh, rmEc);
+        std::ostringstream out3, err3;
+        const int rc3 = runCli({
+            "--standard", "gjb10157", "--format", "json",
+            "--fail-on", "none", "--cache-dir", fpga::core::pathToUtf8(cacheDir),
+            fpga::core::pathToUtf8(srcProbeV)
+        }, out3, err3);
+        check(rc3 == 0 && out3.str().find("\"ruleId\":\"R-10-2\",\"severity\":") != std::string::npos,
+              "P1-1b removing CWD shadow header restores src/local.vh and reports R-10-2 again");
+    }
+
+    // P1-2: In-process incremental cache must reflect cross-file macro propagation
+    {
+        fpga::analysis::IncrementalAnalysisCache::global().clear();
+        const auto macroDir = dir / "p1_macro";
+        std::filesystem::create_directories(macroDir);
+        const auto fileA = macroDir / "a_defs.v";
+        const auto fileB = macroDir / "b_user.v";
+        writeFile(fileA, "`define USE_A 1\n");
+        writeFile(fileB,
+            "module b_user(input wire a, input wire b, output wire y);\n"
+            "`ifdef USE_A\n"
+            "  assign y = a & b;\n"
+            "`else\n"
+            "  assign y = b;\n"
+            "`endif\n"
+            "endmodule\n");
+
+        fpga::analysis::AnalysisOptions incOpts;
+        incOpts.enableIncrementalCache = true;
+        const auto res1 = fpga::analysis::Analyzer(incOpts).analyzePaths({fileA, fileB});
+        const bool unused1 = std::ranges::any_of(res1.violations, [](const auto& v) {
+            return v.ruleId == "RTL-UNUSED-INPUT-PORT";
+        });
+        check(!unused1, "P1-2 initial run uses input a when USE_A is defined in A");
+
+        // Modify only A so B no longer uses input a
+        writeFile(fileA, "// USE_A removed\n");
+        const auto res2 = fpga::analysis::Analyzer(incOpts).analyzePaths({fileA, fileB});
+        const bool unused2 = std::ranges::any_of(res2.violations, [](const auto& v) {
+            return v.ruleId == "RTL-UNUSED-INPUT-PORT";
+        });
+        check(unused2, "P1-2 editing cross-file macro in A invalidates B in incremental cache and reports RTL-UNUSED-INPUT-PORT");
+        fpga::analysis::IncrementalAnalysisCache::global().clear();
+    }
+
+    // P1-3: Disk cache must never skip explicit --export-hierarchy-xml artifact
+    {
+        const auto xmlDir = dir / "p1_xml";
+        const auto cacheDir = dir / "p1_xml_cache";
+        std::filesystem::create_directories(xmlDir);
+        const auto src = xmlDir / "top_xml.v";
+        const auto hxml = xmlDir / "out_hierarchy.xml";
+        writeFile(src, "module top_xml(input wire clk, output reg q); always @(posedge clk) q <= 1'b0; endmodule\n");
+
+        std::ostringstream out1, err1;
+        const int rc1 = runCli({
+            "--standard", "gjb10157", "--format", "json",
+            "--fail-on", "none", "--cache-dir", fpga::core::pathToUtf8(cacheDir),
+            fpga::core::pathToUtf8(src)
+        }, out1, err1);
+        check(rc1 == 0, "P1-3 prime JSON disk cache succeeds");
+
+        std::ostringstream out2, err2;
+        const int rc2 = runCli({
+            "--standard", "gjb10157", "--format", "json",
+            "--fail-on", "none", "--cache-dir", fpga::core::pathToUtf8(cacheDir),
+            "--export-hierarchy-xml", fpga::core::pathToUtf8(hxml),
+            fpga::core::pathToUtf8(src)
+        }, out2, err2);
+        check(rc2 == 0 && std::filesystem::exists(hxml) && std::filesystem::file_size(hxml) > 20,
+              "P1-3 --export-hierarchy-xml always generates XML file even with warm --cache-dir");
+    }
+
+    // P1-4: Truncated/corrupted disk cache payload must be rejected and healed
+    {
+        const auto corDir = dir / "p1_corrupt";
+        const auto cacheDir = dir / "p1_corrupt_cache";
+        std::filesystem::create_directories(corDir);
+        const auto src = corDir / "cor.v";
+        writeFile(src, "module cor(input wire clk, output reg q); always @(posedge clk) q <= 1'b0; endmodule\n");
+
+        std::ostringstream out1, err1;
+        const int rc1 = runCli({
+            "--standard", "gjb10157", "--format", "json",
+            "--fail-on", "none", "--cache-dir", fpga::core::pathToUtf8(cacheDir),
+            fpga::core::pathToUtf8(src)
+        }, out1, err1);
+        check(rc1 == 0 && out1.str().find("\"schemaVersion\":5") != std::string::npos,
+              "P1-4 initial disk cache produces valid JSON");
+
+        // Corrupt cache file by truncating payload after header to a single '{'
+        bool corruptedOne = false;
+        for (const auto& ent : std::filesystem::directory_iterator(cacheDir)) {
+            if (ent.path().extension() == ".cache") {
+                std::ifstream in(ent.path(), std::ios::binary);
+                std::string header;
+                for (int i = 0; i < 6; ++i) {
+                    std::string line;
+                    std::getline(in, line);
+                    header += line + "\n";
+                }
+                in.close();
+                writeFile(ent.path(), header + "{");
+                corruptedOne = true;
+            }
+        }
+        check(corruptedOne, "P1-4 located and truncated disk cache payload");
+
+        std::ostringstream out2, err2;
+        const int rc2 = runCli({
+            "--standard", "gjb10157", "--format", "json",
+            "--fail-on", "none", "--cache-dir", fpga::core::pathToUtf8(cacheDir),
+            fpga::core::pathToUtf8(src)
+        }, out2, err2);
+        check(rc2 == 0 && out2.str().find("\"schemaVersion\":5") != std::string::npos &&
+              out2.str() != "{",
+              "P1-4 truncated disk cache is rejected and re-analyzed cleanly");
+    }
+
+    // Key completeness: Yosys toggle, header/keyword policies, FSM priority, and inputOrdinal must change cache keys
+    {
+        const auto keyDir = dir / "p1_keys";
+        std::filesystem::create_directories(keyDir);
+        const auto src = keyDir / "k.v";
+        writeFile(src, "module k(input wire clk); endmodule\n");
+        const fpga::core::SourceFile sf(src, fpga::core::HdlLanguage::Verilog, "module k(input wire clk); endmodule\n");
+
+        fpga::analysis::AnalysisOptions base;
+        base.standardId = "GJB10157-2021";
+        const auto diskBase = fpga::analysis::computeProjectDiskFingerprint({src}, base, "json", "none", false, std::nullopt, std::nullopt);
+        const auto memBase = fpga::analysis::computeFileCacheKey(sf, base, nullptr, 0);
+
+        auto optYosys = base; optYosys.enableYosysBackend = true;
+        const auto diskYosys = fpga::analysis::computeProjectDiskFingerprint({src}, optYosys, "json", "none", false, std::nullopt, std::nullopt);
+        check(diskBase && diskYosys && *diskBase != *diskYosys, "Disk cache key encodes enableYosysBackend");
+
+        auto optHeader = base; optHeader.verilogHeaderPolicy.configurationKnown = true;
+        const auto diskHeader = fpga::analysis::computeProjectDiskFingerprint({src}, optHeader, "json", "none", false, std::nullopt, std::nullopt);
+        const auto memHeader = fpga::analysis::computeFileCacheKey(sf, optHeader, nullptr, 0);
+        check(diskBase && diskHeader && *diskBase != *diskHeader && memBase != memHeader,
+              "Disk and memory cache keys encode verilogHeaderPolicy");
+
+        auto optKw = base; optKw.verilogKeywordPolicy = fpga::analysis::Gjb10157DocumentedKeywordPolicy;
+        const auto diskKw = fpga::analysis::computeProjectDiskFingerprint({src}, optKw, "json", "none", false, std::nullopt, std::nullopt);
+        const auto memKw = fpga::analysis::computeFileCacheKey(sf, optKw, nullptr, 0);
+        check(diskBase && diskKw && *diskBase != *diskKw && memBase != memKw,
+              "Disk and memory cache keys encode verilogKeywordPolicy");
+
+        const auto memOrd1 = fpga::analysis::computeFileCacheKey(sf, base, nullptr, 1);
+        check(memBase != memOrd1, "Memory cache key encodes source inputOrdinal");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -443,6 +699,7 @@ int main() {
     testWhiteboxBlackboxHierarchyXml(root);
     testCommentedRtlCodeIgnored(root);
     testIncludeMacroAndAttributeFsmCaseWidth(root);
+    testCacheCorrectnessAndIntegrityP1(root);
 
     std::filesystem::remove_all(root, ec);
     if (gFailures != 0) {
