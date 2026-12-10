@@ -21,6 +21,8 @@ class QPushButton;
 class QComboBox;
 class QLineEdit;
 class QTabBar;
+class QToolButton;
+class QActionGroup;
 
 namespace fpga::gui {
 
@@ -71,6 +73,9 @@ private:
     void showViolation(int row);
     void openTreeLocation(QTreeWidgetItem* item);
     void loadSourceLocation(const QString& path, int line);
+    void setSourceEncoding(const QString& encodingId);
+    void applyEditorFont(const QString& family, int pointSize);
+    void chooseCustomEditorFont();
     void exportReport(const QString& format);
     void setAnalysisRunning(bool running);
 
@@ -84,6 +89,14 @@ private:
     QString projectPath_;
     QStringList sourcePaths_;
     QString loadedSourcePath_;
+    QString sourceEncoding_{QStringLiteral("auto")};
+    QString codeFontFamily_;
+    int codeFontSize_{13};
+    QToolButton* encodingButton_{nullptr};
+    QToolButton* fontButton_{nullptr};
+    QActionGroup* encodingGroup_{nullptr};
+    QActionGroup* fontFamilyGroup_{nullptr};
+    QActionGroup* fontSizeGroup_{nullptr};
     GuiProjectOverrides projectOverrides_;
     QTreeWidget* projectTree_{nullptr};
     QPlainTextEdit* sourceEditor_{nullptr};

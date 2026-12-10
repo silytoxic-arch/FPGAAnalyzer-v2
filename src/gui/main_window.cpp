@@ -40,6 +40,7 @@
 #include <QFileInfo>
 #include <QFont>
 #include <QFontDatabase>
+#include <QFontDialog>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLocale>
@@ -59,10 +60,12 @@
 #include <QScreen>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSettings>
 #include <QStatusBar>
 #include <QTableWidget>
 #include <QTimer>
 #include <QTextBlock>
+#include <QToolButton>
 #include <QTextCursor>
 #include <QTextDocument>
 #include <QToolBar>
@@ -761,6 +764,22 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
                 headerLay->setContentsMargins(0, 0, 10, 0);
                 headerLay->setSpacing(6);
                 headerLay->addWidget(sourceTitle_, 1);
+                encodingButton_ = new QToolButton(headerBar);
+                encodingButton_->setObjectName("editorToolBtn");
+                encodingButton_->setPopupMode(QToolButton::InstantPopup);
+                encodingButton_->setCursor(Qt::PointingHandCursor);
+                encodingButton_->setToolTip(tr("切换源码预览字符编码（不修改磁盘原文件）"));
+                encodingButton_->setText(tr("编码: 自动 ▾"));
+                headerLay->addWidget(encodingButton_);
+
+                fontButton_ = new QToolButton(headerBar);
+                fontButton_->setObjectName("editorToolBtn");
+                fontButton_->setPopupMode(QToolButton::InstantPopup);
+                fontButton_->setCursor(Qt::PointingHandCursor);
+                fontButton_->setToolTip(tr("切换代码显示字体与字号"));
+                fontButton_->setText(tr("字体 ▾"));
+                headerLay->addWidget(fontButton_);
+
                 auto* findBtn = new QPushButton(tr("查找"), headerBar);
                 findBtn->setObjectName("sourceFindButton");
                 findBtn->setToolTip(tr("在当前文件或工程 RTL 中查找关键字 (%1)").arg(QKeySequence(QKeySequence::Find).toString(QKeySequence::NativeText)));
@@ -964,6 +983,97 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     auto* appearanceMenu=viewMenu->addMenu(tr("外观"));auto* appearanceGroup=new QActionGroup(this);
     const QStringList appearances{tr("跟随系统"),tr("浅色"),tr("深色")};
     for(int i=0;i<appearances.size();++i){auto* action=appearanceMenu->addAction(appearances[i]);action->setObjectName(QStringLiteral("appearance%1").arg(i));action->setCheckable(true);appearanceGroup->addAction(action);if(i==0)action->setChecked(true);connect(action,&QAction::triggered,this,[this,i]{applyAppearance(i);});}
+
+    // 源码编码菜单（视图菜单 + 源码预览标题栏快捷按钮共享同一菜单）
+    auto* encodingMenu = viewMenu->addMenu(tr("源码编码"));
+    encodingMenu->setObjectName("sourceEncodingMenu");
+    encodingGroup_ = new QActionGroup(this);
+    encodingGroup_->setExclusive(true);
+    struct EncodingEntry { const char* id; QString label; };
+    const std::vector<EncodingEntry> encodings{
+        {"auto",      tr("自动识别（UTF-8 / GB18030）")},
+        {"utf-8",     tr("使用 UTF-8 编码")},
+        {"utf-8-bom", tr("使用 UTF-8-BOM 编码")},
+        {"gb18030",   tr("使用 GB18030 / GBK（中文 ANSI）编码")},
+        {"utf-16le",  tr("使用 UCS-2 / UTF-16 Little Endian 编码")},
+        {"utf-16be",  tr("使用 UCS-2 / UTF-16 Big Endian 编码")},
+        {"latin1",    tr("使用 ISO-8859-1 (Latin-1) 编码")},
+    };
+    for (const auto& enc : encodings) {
+        auto* act = encodingMenu->addAction(enc.label);
+        const QString encId = QString::fromLatin1(enc.id);
+        act->setCheckable(true);
+        act->setData(encId);
+        act->setObjectName(QStringLiteral("encoding_%1").arg(encId));
+        encodingGroup_->addAction(act);
+        connect(act, &QAction::triggered, this, [this, encId] { setSourceEncoding(encId); });
+    }
+    if (encodingButton_) encodingButton_->setMenu(encodingMenu);
+
+    // 代码字体菜单（视图菜单 + 源码预览标题栏快捷按钮共享同一菜单）
+    auto* fontMenu = viewMenu->addMenu(tr("代码字体"));
+    fontMenu->setObjectName("codeFontMenu");
+    fontFamilyGroup_ = new QActionGroup(this);
+    fontFamilyGroup_->setExclusive(true);
+    const QStringList installedFamilies = QFontDatabase::families();
+    const QStringList preferredFonts{
+        QStringLiteral("JetBrains Mono"),
+        QStringLiteral("Cascadia Mono"),
+        QStringLiteral("Cascadia Code"),
+        QStringLiteral("Fira Code"),
+        QStringLiteral("SF Mono"),
+        QStringLiteral("Menlo"),
+        QStringLiteral("Monaco"),
+        QStringLiteral("Consolas"),
+        QStringLiteral("Source Code Pro"),
+        QStringLiteral("DejaVu Sans Mono"),
+        QStringLiteral("Courier New"),
+        QStringLiteral("PingFang SC"),
+        QStringLiteral("Microsoft YaHei"),
+        QStringLiteral("SimSun"),
+        QStringLiteral("Songti SC"),
+    };
+    {
+        auto* defAct = fontMenu->addAction(tr("系统默认等宽字体"));
+        defAct->setCheckable(true);
+        defAct->setData(QString());
+        fontFamilyGroup_->addAction(defAct);
+        connect(defAct, &QAction::triggered, this, [this] { applyEditorFont(QString(), codeFontSize_); });
+    }
+    fontMenu->addSeparator();
+    for (const auto& fam : preferredFonts) {
+        if (!installedFamilies.contains(fam, Qt::CaseInsensitive)) continue;
+        auto* act = fontMenu->addAction(fam);
+        act->setCheckable(true);
+        act->setData(fam);
+        fontFamilyGroup_->addAction(act);
+        connect(act, &QAction::triggered, this, [this, fam] { applyEditorFont(fam, codeFontSize_); });
+    }
+    fontMenu->addSeparator();
+    auto* sizeMenu = fontMenu->addMenu(tr("字号大小"));
+    fontSizeGroup_ = new QActionGroup(this);
+    fontSizeGroup_->setExclusive(true);
+    for (const int pt : {10, 11, 12, 13, 14, 15, 16, 18}) {
+        auto* act = sizeMenu->addAction(QStringLiteral("%1 pt").arg(pt));
+        act->setCheckable(true);
+        act->setData(pt);
+        fontSizeGroup_->addAction(act);
+        connect(act, &QAction::triggered, this, [this, pt] { applyEditorFont(codeFontFamily_, pt); });
+    }
+    fontMenu->addSeparator();
+    auto* customFontAct = fontMenu->addAction(tr("选择其他系统字体…"));
+    connect(customFontAct, &QAction::triggered, this, &MainWindow::chooseCustomEditorFont);
+    if (fontButton_) fontButton_->setMenu(fontMenu);
+
+    // 恢复上次保存的编码与代码字体偏好
+    {
+        QSettings settings(QStringLiteral("FPGAAnalyzer"), QStringLiteral("FPGAHDLStaticAnalyzer"));
+        const QString savedEnc = settings.value(QStringLiteral("editor/encoding"), QStringLiteral("auto")).toString();
+        const QString savedFont = settings.value(QStringLiteral("editor/fontFamily"), QString()).toString();
+        const int savedSize = std::clamp(settings.value(QStringLiteral("editor/fontPointSize"), 13).toInt(), 9, 28);
+        setSourceEncoding(savedEnc);
+        applyEditorFont(savedFont, savedSize);
+    }
 #if QT_VERSION >= QT_VERSION_CHECK(6,5,0)
     connect(QGuiApplication::styleHints(),&QStyleHints::colorSchemeChanged,this,[this]{if(appearanceMode_==0)applyAppearance(0);});
 #endif
@@ -2219,7 +2329,8 @@ void MainWindow::showFindDialog() {
             const auto target = filesystemPath(filePath).lexically_normal();
             for (const auto& snapshot : lastResult_->sourceSnapshots) {
                 if (snapshot.path().lexically_normal() == target) {
-                    const auto decoded = report::decodeSourceToUtf8(snapshot.content());
+                    const auto decoded = report::decodeSourceWithEncoding(
+                        snapshot.content(), sourceEncoding_.toStdString());
                     return QString::fromUtf8(decoded.data(), static_cast<int>(decoded.size()));
                 }
             }
@@ -2227,8 +2338,9 @@ void MainWindow::showFindDialog() {
         QFile f(filePath);
         if (!f.open(QIODevice::ReadOnly)) return {};
         const auto bytes = f.readAll();
-        const auto decoded = report::decodeSourceToUtf8(
-            std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())));
+        const auto decoded = report::decodeSourceWithEncoding(
+            std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())),
+            sourceEncoding_.toStdString());
         return QString::fromUtf8(decoded.data(), static_cast<int>(decoded.size()));
     };
 
@@ -2429,7 +2541,8 @@ void MainWindow::loadSourceLocation(const QString& path, int line) {
             const auto target = filesystemPath(path).lexically_normal();
             for (const auto& snapshot : lastResult_->sourceSnapshots) {
                 if (snapshot.path().lexically_normal() == target) {
-                    decoded = report::decodeSourceToUtf8(snapshot.content());
+                    decoded = report::decodeSourceWithEncoding(
+                        snapshot.content(), sourceEncoding_.toStdString());
                     break;
                 }
             }
@@ -2441,8 +2554,9 @@ void MainWindow::loadSourceLocation(const QString& path, int line) {
                 return;
             }
             const auto bytes = file.readAll();
-            decoded = report::decodeSourceToUtf8(
-                std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())));
+            decoded = report::decodeSourceWithEncoding(
+                std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())),
+                sourceEncoding_.toStdString());
         }
         sourceEditor_->setPlainText(QString::fromUtf8(decoded->data(), static_cast<int>(decoded->size())));
         loadedSourcePath_ = path;
@@ -2477,6 +2591,88 @@ void MainWindow::loadSourceLocation(const QString& path, int line) {
         sourceEditor_->setTextCursor(cursor);
         sourceEditor_->centerCursor();
         sourceEditor_->setFocus();
+    }
+}
+
+void MainWindow::setSourceEncoding(const QString& encodingId) {
+    const QString normalized = encodingId.isEmpty() ? QStringLiteral("auto") : encodingId;
+    sourceEncoding_ = normalized;
+    QSettings settings(QStringLiteral("FPGAAnalyzer"), QStringLiteral("FPGAHDLStaticAnalyzer"));
+    settings.setValue(QStringLiteral("editor/encoding"), sourceEncoding_);
+
+    if (encodingGroup_) {
+        bool matched = false;
+        for (auto* act : encodingGroup_->actions()) {
+            if (act->data().toString() == sourceEncoding_) {
+                act->setChecked(true);
+                matched = true;
+                break;
+            }
+        }
+        if (!matched && !encodingGroup_->actions().isEmpty()) {
+            encodingGroup_->actions().first()->setChecked(true);
+            sourceEncoding_ = QStringLiteral("auto");
+        }
+    }
+    if (encodingButton_) {
+        QString shortLabel = tr("自动");
+        if (sourceEncoding_ == QStringLiteral("utf-8")) shortLabel = QStringLiteral("UTF-8");
+        else if (sourceEncoding_ == QStringLiteral("utf-8-bom")) shortLabel = QStringLiteral("UTF-8-BOM");
+        else if (sourceEncoding_ == QStringLiteral("gb18030")) shortLabel = QStringLiteral("GB18030");
+        else if (sourceEncoding_ == QStringLiteral("utf-16le")) shortLabel = QStringLiteral("UTF-16 LE");
+        else if (sourceEncoding_ == QStringLiteral("utf-16be")) shortLabel = QStringLiteral("UTF-16 BE");
+        else if (sourceEncoding_ == QStringLiteral("latin1")) shortLabel = QStringLiteral("Latin-1");
+        encodingButton_->setText(tr("编码: %1 ▾").arg(shortLabel));
+    }
+
+    // Re-decode and refresh currently open file in place, preserving cursor line
+    if (!loadedSourcePath_.isEmpty() && sourceEditor_) {
+        const int curLine = sourceEditor_->textCursor().blockNumber() + 1;
+        const QString path = loadedSourcePath_;
+        loadedSourcePath_.clear();
+        loadSourceLocation(path, curLine);
+        statusBar()->showMessage(tr("已切换源码预览编码为 %1").arg(sourceEncoding_.toUpper()), 3000);
+    }
+}
+
+void MainWindow::applyEditorFont(const QString& family, int pointSize) {
+    codeFontFamily_ = family;
+    codeFontSize_ = std::clamp(pointSize, 9, 28);
+    QSettings settings(QStringLiteral("FPGAAnalyzer"), QStringLiteral("FPGAHDLStaticAnalyzer"));
+    settings.setValue(QStringLiteral("editor/fontFamily"), codeFontFamily_);
+    settings.setValue(QStringLiteral("editor/fontPointSize"), codeFontSize_);
+
+    QFont font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    if (!codeFontFamily_.isEmpty()) {
+        font.setFamily(codeFontFamily_);
+    }
+    font.setPointSize(codeFontSize_);
+    if (sourceEditor_) {
+        static_cast<SourceEditor*>(sourceEditor_)->setEditorFont(font);
+    }
+    if (fontFamilyGroup_) {
+        for (auto* act : fontFamilyGroup_->actions()) {
+            act->setChecked(act->data().toString().compare(codeFontFamily_, Qt::CaseInsensitive) == 0);
+        }
+    }
+    if (fontSizeGroup_) {
+        for (auto* act : fontSizeGroup_->actions()) {
+            act->setChecked(act->data().toInt() == codeFontSize_);
+        }
+    }
+    if (fontButton_) {
+        const QString labelFamily = codeFontFamily_.isEmpty() ? font.family() : codeFontFamily_;
+        fontButton_->setText(tr("字体: %1 %2pt ▾").arg(labelFamily).arg(codeFontSize_));
+    }
+}
+
+void MainWindow::chooseCustomEditorFont() {
+    QFont current = sourceEditor_ ? sourceEditor_->font()
+                                  : QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    bool ok = false;
+    const QFont chosen = QFontDialog::getFont(&ok, current, this, tr("选择代码显示字体"));
+    if (ok) {
+        applyEditorFont(chosen.family(), chosen.pointSize() > 0 ? chosen.pointSize() : codeFontSize_);
     }
 }
 

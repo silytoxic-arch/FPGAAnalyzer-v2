@@ -67,6 +67,7 @@ class SourceEditor final : public QPlainTextEdit {
 public:
     explicit SourceEditor(QWidget* parent=nullptr);
     void setDark(bool dark);
+    void setEditorFont(const QFont& font);
     // Maps 1-based line number -> severity rank (1=Error/Critical, 2=Warning, 3=Suggestion/Info).
     void setDiagnostics(const QMap<int, int>& lineSeverities);
     [[nodiscard]] const QMap<int, int>& diagnostics() const noexcept { return diagnostics_; }

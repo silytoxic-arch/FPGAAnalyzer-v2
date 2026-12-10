@@ -493,8 +493,19 @@ SourceEditor::SourceEditor(QWidget* parent):QPlainTextEdit(parent) {
     connect(this,&QPlainTextEdit::blockCountChanged,this,[this]{setViewportMargins(gutterWidth(),0,0,0);});
     connect(this,&QPlainTextEdit::updateRequest,this,[this](const QRect& r,int dy){if(dy)gutter_->scroll(0,dy);else gutter_->update(0,r.y(),gutter_->width(),r.height());});
     connect(this,&QPlainTextEdit::cursorPositionChanged,this,[this]{highlightLine();});
+    connect(this,&QPlainTextEdit::selectionChanged,this,[this]{highlightLine();});
     connect(this,&QPlainTextEdit::textChanged,this,[this]{highlightLine();});
     setViewportMargins(gutterWidth(),0,0,0);setTabStopDistance(fontMetrics().horizontalAdvance(' ')*4);
+    setDark(false);
+}
+void SourceEditor::setEditorFont(const QFont& f) {
+    QPlainTextEdit::setFont(f);
+    if (document()) document()->setDefaultFont(f);
+    if (gutter_) gutter_->setFont(f);
+    setViewportMargins(gutterWidth(), 0, 0, 0);
+    setTabStopDistance(fontMetrics().horizontalAdvance(' ') * 4);
+    if (gutter_) gutter_->update();
+    viewport()->update();
 }
 void SourceEditor::selectLineAtY(int y) {
     auto block = firstVisibleBlock();
@@ -512,7 +523,20 @@ void SourceEditor::selectLineAtY(int y) {
 }
 int SourceEditor::gutterWidth()const{return 30+fontMetrics().horizontalAdvance('9')*std::max(2,static_cast<int>(QString::number(blockCount()).size()));}
 void SourceEditor::resizeEvent(QResizeEvent* event){QPlainTextEdit::resizeEvent(event);const auto r=contentsRect();gutter_->setGeometry(r.left(),r.top(),gutterWidth(),r.height());}
-void SourceEditor::setDark(bool dark){dark_=dark;highlighter_->setDark(dark);gutter_->update();highlightLine();}
+void SourceEditor::setDark(bool dark){
+    dark_=dark;
+    QPalette pal = palette();
+    const QColor selBg(dark_ ? "#38BDF8" : "#7DD3FC");
+    const QColor selFg(dark_ ? "#0B1120" : "#0F172A");
+    pal.setColor(QPalette::Highlight, selBg);
+    pal.setColor(QPalette::HighlightedText, selFg);
+    pal.setColor(QPalette::Inactive, QPalette::Highlight, QColor(dark_ ? "#1E4D6B" : "#BAE6FD"));
+    pal.setColor(QPalette::Inactive, QPalette::HighlightedText, QColor(dark_ ? "#E2E8F0" : "#0F172A"));
+    setPalette(pal);
+    highlighter_->setDark(dark);
+    gutter_->update();
+    highlightLine();
+}
 void SourceEditor::setDiagnostics(const QMap<int, int>& lineSeverities){diagnostics_=lineSeverities;gutter_->update();highlightLine();}
 void SourceEditor::setSearchHighlight(const QString& query, bool matchCase, bool wholeWord,
                                       int activeStart, int activeLength) {
@@ -556,6 +580,36 @@ void SourceEditor::highlightLine(){
     line.cursor=textCursor();
     line.cursor.clearSelection();
     selections.push_back(line);
+
+    // Smart occurrence highlighting when user selects a single HDL identifier
+    if (searchQuery_.isEmpty()) {
+        const QTextCursor selCur = textCursor();
+        if (selCur.hasSelection()) {
+            const QString selectedText = selCur.selectedText();
+            static const QRegularExpression kIdentRe(QStringLiteral("^[A-Za-z_][A-Za-z0-9_$]{1,79}$"));
+            if (kIdentRe.match(selectedText).hasMatch()) {
+                QTextCursor scan(document());
+                const int selStart = selCur.selectionStart();
+                const int selEnd = selCur.selectionEnd();
+                int occCount = 0;
+                constexpr int kMaxOccurrences = 500;
+                while (occCount < kMaxOccurrences) {
+                    scan = document()->find(selectedText, scan,
+                                            QTextDocument::FindWholeWords | QTextDocument::FindCaseSensitively);
+                    if (scan.isNull()) break;
+                    if (scan.selectionStart() == selStart && scan.selectionEnd() == selEnd) {
+                        continue;
+                    }
+                    QTextEdit::ExtraSelection occ;
+                    occ.format.setBackground(QColor(dark_ ? "#164E63" : "#CCFBF1"));
+                    occ.format.setForeground(QColor(dark_ ? "#E0F2FE" : "#0F172A"));
+                    occ.cursor = scan;
+                    selections.push_back(occ);
+                    ++occCount;
+                }
+            }
+        }
+    }
 
     if (!searchQuery_.isEmpty()) {
         QTextDocument::FindFlags flags;
@@ -665,7 +719,10 @@ QString studioStyleSheet(bool dark) {
         QLabel#statisticsPanelTitle { color: @ink; font-weight: 600; font-size: 12px; }
         QLabel#notice { color: @secondary; background: transparent; font-size: 11px; padding: 6px 4px; }
         QPlainTextEdit { color: @ink; background: @surface; border: 0; padding: 10px; selection-background-color: @textSelection; selection-color: @textSelectionInk; }
-        QPlainTextEdit#sourceEditor { font-family: "SF Mono", Menlo, "Cascadia Mono", Consolas, monospace; font-size: 12.5px; selection-background-color: @textSelection; selection-color: @textSelectionInk; }
+        QPlainTextEdit#sourceEditor { selection-background-color: @textSelection; selection-color: @textSelectionInk; }
+        QToolButton#editorToolBtn { background: @subtle; color: @secondary; border: 1px solid @border; border-radius: 6px; padding: 2px 9px; font-size: 11.5px; font-weight: 500; min-height: 22px; }
+        QToolButton#editorToolBtn:hover { background: @navHover; color: @ink; border-color: @borderStrong; }
+        QToolButton#editorToolBtn::menu-indicator { image: none; width: 0px; }
         QTreeWidget { background: transparent; color: @ink; border: 0; outline: 0; show-decoration-selected: 0; }
         QTreeWidget::item { padding: 4px 4px; border-radius: 6px; border: none; outline: none; }
         QTreeWidget::item:hover { background: @navHover; }
@@ -737,8 +794,8 @@ QString studioStyleSheet(bool dark) {
         {"@scrollThumb",dark?"#3E4556":"#C8CDD9"},
         {"@accent",dark?"#4DA3FF":"#0071E3"},
         {"@selection",dark?"#1B3554":"#E7F2FE"},
-        {"@textSelection",dark?"#265D97":"#B3D7FF"},
-        {"@textSelectionInk",dark?"#FFFFFF":"#1A1D24"},
+        {"@textSelectionInk",dark?"#0B1120":"#0F172A"},
+        {"@textSelection",dark?"#38BDF8":"#7DD3FC"},
         {"@primaryHover",dark?"#3196FF":"#0077ED"},
         {"@primaryPressed",dark?"#0062CC":"#005BBF"},
         {"@primary",dark?"#0A84FF":"#0071E3"},

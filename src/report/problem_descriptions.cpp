@@ -105,11 +105,15 @@ std::string xml(std::string_view text) {
     }
     return result;
 }
-std::string paragraph(std::string_view text, bool bold=false, bool code=false, bool keep=false) {
+std::string unifiedRunPr() {
+    // 统一格式：中文字体 宋体，西文字体 Times New Roman，常规，五号（10.5pt = 21 half-points）
+    return "<w:rPr><w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" "
+           "w:cs=\"Times New Roman\" w:eastAsia=\"宋体\"/><w:sz w:val=\"21\"/><w:szCs w:val=\"21\"/></w:rPr>";
+}
+std::string paragraph(std::string_view text, bool /*bold*/=false, bool code=false, bool keep=false) {
     return "<w:p><w:pPr>"+std::string(keep?"<w:keepNext/>":"")+"<w:spacing w:after=\"80\" w:line=\"276\" w:lineRule=\"auto\"/>"+
-        (code?"<w:ind w:left=\"360\"/>":"")+"</w:pPr><w:r><w:rPr>"+
-        (code?"<w:rFonts w:ascii=\"Menlo\" w:hAnsi=\"Menlo\" w:eastAsia=\"Songti SC\"/>":"")+
-        (bold?"<w:b/>":"")+"<w:sz w:val=\""+(code?"21":"24")+"\"/></w:rPr><w:t xml:space=\"preserve\">"+xml(text)+"</w:t></w:r></w:p>";
+        (code?"<w:ind w:left=\"360\"/>":"")+"</w:pPr><w:r>"+unifiedRunPr()+
+        "<w:t xml:space=\"preserve\">"+xml(text)+"</w:t></w:r></w:p>";
 }
 std::uint32_t crc(std::string_view text) {
     std::uint32_t value=~0U;
@@ -152,7 +156,7 @@ void writeProblemDescriptions(const analysis::AnalysisResult& result,std::span<c
     }
     std::string body="<w:tbl><w:tblPr><w:tblW w:w=\"9026\" w:type=\"dxa\"/><w:tblBorders>";
     for(auto edge:{"top","left","bottom","right","insideH","insideV"})body+="<w:"+std::string(edge)+" w:val=\"single\" w:sz=\"6\" w:color=\"000000\"/>";
-    body+="</w:tblBorders><w:tblLayout w:type=\"fixed\"/><w:tblCellMar><w:top w:w=\"120\" w:type=\"dxa\"/><w:left w:w=\"160\" w:type=\"dxa\"/><w:bottom w:w=\"120\" w:type=\"dxa\"/><w:right w:w=\"160\" w:type=\"dxa\"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w=\"9026\"/></w:tblGrid><w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:tcPr><w:tcW w:w=\"9026\" w:type=\"dxa\"/></w:tcPr><w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val=\"28\"/></w:rPr><w:t>问题描述</w:t></w:r></w:p></w:tc></w:tr>";
+    body+="</w:tblBorders><w:tblLayout w:type=\"fixed\"/><w:tblCellMar><w:top w:w=\"120\" w:type=\"dxa\"/><w:left w:w=\"160\" w:type=\"dxa\"/><w:bottom w:w=\"120\" w:type=\"dxa\"/><w:right w:w=\"160\" w:type=\"dxa\"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w=\"9026\"/></w:tblGrid><w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:tcPr><w:tcW w:w=\"9026\" w:type=\"dxa\"/></w:tcPr><w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr><w:r>"+unifiedRunPr()+"<w:t>问题描述</w:t></w:r></w:p></w:tc></w:tr>";
     for(const auto& [key,group]:groups) {
         const auto id=analysis::standardRuleDisplayId(group.clause);const auto detail=analysis::findStandardRuleDetail(group.clause);
         const bool verilog=group.clause.starts_with("GJB10157.");
@@ -172,20 +176,19 @@ void writeProblemDescriptions(const analysis::AnalysisResult& result,std::span<c
             if(!snapshot||conflict){for(auto line:locations)body+=paragraph("Line "+std::to_string(line)+"：无法可靠取得分析时的源码快照，请重新分析。",false,true);continue;}
             std::string converted;
             if (!validUtf8(*snapshot)) {
-                const auto decoded = legacySourceUtf8(*snapshot);
-                if (decoded) {
+                if (const auto decoded = legacySourceUtf8(*snapshot)) {
                     converted = *decoded;
-                    body += paragraph("源码快照不是有效 UTF-8，以下片段按 GB18030（兼容 GBK）解码显示；编码为推测，未修改原文件。");
                     snapshot = &converted;
-                } else {
-                    body += paragraph("源码快照编码无法可靠识别，以下无法解码的字节显示为 �；未修改原文件。");
                 }
             }
             std::vector<std::string> lines;std::istringstream stream(*snapshot);for(std::string line;std::getline(stream,line);){if(!line.empty()&&line.back()=='\r')line.pop_back();lines.push_back(std::move(line));}
-            std::set<std::size_t> excerpt;
-            for(auto line:locations){if(line==0||line>lines.size()){body+=paragraph("Line "+std::to_string(line)+"：超出源码快照范围。",false,true);continue;}const auto first=line>2?line-2:1;for(auto at=first;at<=std::min(lines.size(),line+2);++at)excerpt.insert(at);}
-            std::size_t previous=0;
-            for(auto line:excerpt){if(previous&&line>previous+1)body+=paragraph("…",false,true);body+=paragraph("Line "+std::to_string(line)+": "+lines[line-1],locations.contains(line),true);previous=line;}
+            for(auto line:locations){
+                if(line==0||line>lines.size()){
+                    body+=paragraph("Line "+std::to_string(line)+"：超出源码范围。",false,true);
+                    continue;
+                }
+                body+=paragraph("Line "+std::to_string(line)+": "+lines[line-1],false,true);
+            }
         }
         body+="</w:tc></w:tr>";
     }
@@ -201,7 +204,7 @@ void writeProblemDescriptions(const analysis::AnalysisResult& result,std::span<c
                 "<w:bottom w:w=\"100\" w:type=\"dxa\"/><w:right w:w=\"140\" w:type=\"dxa\"/>"
                 "</w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w=\"9026\"/></w:tblGrid>"
                 "<w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:tcPr><w:tcW w:w=\"9026\" w:type=\"dxa\"/></w:tcPr>"
-                "<w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val=\"28\"/></w:rPr>"
+                "<w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr><w:r>" + unifiedRunPr() +
                 "<w:t>豁免项及审批理由清单</w:t></w:r></w:p></w:tc></w:tr>";
         std::size_t idx = 0;
         for (const auto& w : result.waivedViolations) {
@@ -228,13 +231,173 @@ void writeProblemDescriptions(const analysis::AnalysisResult& result,std::span<c
         {"_rels/.rels",declaration+"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>"},
         {"word/document.xml",declaration+"<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>"+body+"</w:body></w:document>"},
         {"word/_rels/document.xml.rels",declaration+"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"styles\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>"},
-        {"word/styles.xml",declaration+"<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:eastAsia=\"Songti SC\"/><w:sz w:val=\"24\"/><w:lang w:val=\"zh-CN\"/></w:rPr></w:rPrDefault></w:docDefaults></w:styles>"}
+        {"word/styles.xml",declaration+"<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:cs=\"Times New Roman\" w:eastAsia=\"宋体\"/><w:sz w:val=\"21\"/><w:szCs w:val=\"21\"/><w:lang w:val=\"zh-CN\"/></w:rPr></w:rPrDefault></w:docDefaults></w:styles>"}
     });
 }
 
-std::string decodeSourceToUtf8(std::string_view raw) {
+namespace {
+void appendUtf8CodePoint(std::string& out, std::uint32_t cp) {
+    if (cp <= 0x7F) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FF) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0x10FFFF) {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.append("\xEF\xBF\xBD");
+    }
+}
+
+std::string sanitizeUtf8(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (std::size_t at = 0; at < raw.size();) {
+        const auto next = scalar(raw, at);
+        if (next.valid) {
+            out.append(raw.substr(at, next.bytes));
+        } else {
+            out.append("\xEF\xBF\xBD");
+        }
+        at += next.bytes;
+    }
+    return out;
+}
+
+std::string decodeUtf16ToUtf8(std::string_view raw, bool bigEndian) {
+    std::size_t offset = 0;
+    if (raw.size() >= 2) {
+        const auto b0 = static_cast<unsigned char>(raw[0]);
+        const auto b1 = static_cast<unsigned char>(raw[1]);
+        if ((bigEndian && b0 == 0xFE && b1 == 0xFF) ||
+            (!bigEndian && b0 == 0xFF && b1 == 0xFE)) {
+            offset = 2;
+        }
+    }
+    auto readUnit = [&](std::size_t pos) -> std::uint16_t {
+        const auto b0 = static_cast<unsigned char>(raw[pos]);
+        const auto b1 = static_cast<unsigned char>(raw[pos + 1]);
+        return bigEndian ? static_cast<std::uint16_t>((b0 << 8) | b1)
+                         : static_cast<std::uint16_t>((b1 << 8) | b0);
+    };
+    std::string out;
+    out.reserve(raw.size());
+    for (std::size_t i = offset; i + 1 < raw.size(); i += 2) {
+        const std::uint16_t u1 = readUnit(i);
+        if (u1 >= 0xD800 && u1 <= 0xDBFF && i + 3 < raw.size()) {
+            const std::uint16_t u2 = readUnit(i + 2);
+            if (u2 >= 0xDC00 && u2 <= 0xDFFF) {
+                const std::uint32_t cp = 0x10000 +
+                    ((static_cast<std::uint32_t>(u1 - 0xD800) << 10) |
+                     static_cast<std::uint32_t>(u2 - 0xDC00));
+                appendUtf8CodePoint(out, cp);
+                i += 2;
+                continue;
+            }
+        }
+        if (u1 >= 0xD800 && u1 <= 0xDFFF) {
+            out.append("\xEF\xBF\xBD");
+        } else {
+            appendUtf8CodePoint(out, u1);
+        }
+    }
+    if ((raw.size() - offset) % 2 != 0) {
+        out.append("\xEF\xBF\xBD");
+    }
+    return out;
+}
+
+std::string decodeLatin1ToUtf8(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char ch : raw) {
+        appendUtf8CodePoint(out, ch);
+    }
+    return out;
+}
+
+std::string decodeGb18030Lenient(std::string_view raw) {
+    if (const auto exact = legacySourceUtf8(raw)) return *exact;
+#ifdef _WIN32
+    if (raw.empty()) return {};
+    const int inputLen = static_cast<int>(std::min<std::size_t>(
+        raw.size(), static_cast<std::size_t>(std::numeric_limits<int>::max())));
+    int wideLen = MultiByteToWideChar(54936, 0, raw.data(), inputLen, nullptr, 0);
+    UINT cp = 54936;
+    if (wideLen <= 0) {
+        cp = 936;
+        wideLen = MultiByteToWideChar(cp, 0, raw.data(), inputLen, nullptr, 0);
+    }
+    if (wideLen > 0) {
+        std::wstring wide(static_cast<std::size_t>(wideLen), L'\0');
+        MultiByteToWideChar(cp, 0, raw.data(), inputLen, wide.data(), wideLen);
+        const int utf8Len = WideCharToMultiByte(CP_UTF8, 0, wide.data(), wideLen, nullptr, 0, nullptr, nullptr);
+        if (utf8Len > 0) {
+            std::string out(static_cast<std::size_t>(utf8Len), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, wide.data(), wideLen, out.data(), utf8Len, nullptr, nullptr);
+            return out;
+        }
+    }
+#else
+    auto converter = iconv_open("UTF-8//IGNORE", "GB18030");
+    if (converter != reinterpret_cast<iconv_t>(-1)) {
+        std::string result(raw.size() * 4 + 16, '\0');
+        char* input = const_cast<char*>(raw.data());
+        char* output = result.data();
+        auto remainingInput = raw.size(), remainingOutput = result.size();
+        iconv(converter, &input, &remainingInput, &output, &remainingOutput);
+        iconv_close(converter);
+        result.resize(result.size() - remainingOutput);
+        return sanitizeUtf8(result);
+    }
+#endif
+    return sanitizeUtf8(raw);
+}
+} // namespace
+
+std::string decodeSourceWithEncoding(std::string_view raw, std::string_view encodingId) {
+    if (encodingId == "utf-8" || encodingId == "utf-8-bom") {
+        if (raw.size() >= 3 && raw.compare(0, 3, "\xEF\xBB\xBF") == 0) {
+            raw.remove_prefix(3);
+        }
+        return validUtf8(raw) ? std::string(raw) : sanitizeUtf8(raw);
+    }
+    if (encodingId == "gb18030" || encodingId == "gbk" || encodingId == "ansi") {
+        return decodeGb18030Lenient(raw);
+    }
+    if (encodingId == "utf-16le") {
+        return decodeUtf16ToUtf8(raw, false);
+    }
+    if (encodingId == "utf-16be") {
+        return decodeUtf16ToUtf8(raw, true);
+    }
+    if (encodingId == "latin1" || encodingId == "iso-8859-1") {
+        return decodeLatin1ToUtf8(raw);
+    }
+    // "auto": BOM check -> UTF-8 -> GB18030/GBK -> sanitized UTF-8
+    if (raw.size() >= 3 && raw.compare(0, 3, "\xEF\xBB\xBF") == 0) {
+        const auto body = raw.substr(3);
+        if (validUtf8(body)) return std::string(body);
+    }
+    if (raw.size() >= 2) {
+        const auto b0 = static_cast<unsigned char>(raw[0]);
+        const auto b1 = static_cast<unsigned char>(raw[1]);
+        if (b0 == 0xFF && b1 == 0xFE) return decodeUtf16ToUtf8(raw, false);
+        if (b0 == 0xFE && b1 == 0xFF) return decodeUtf16ToUtf8(raw, true);
+    }
     if (validUtf8(raw)) return std::string(raw);
     if (const auto decoded = legacySourceUtf8(raw)) return *decoded;
-    return std::string(raw);
+    return sanitizeUtf8(raw);
+}
+
+std::string decodeSourceToUtf8(std::string_view raw) {
+    return decodeSourceWithEncoding(raw, "auto");
 }
 }
