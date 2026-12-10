@@ -535,6 +535,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     softwareMetricsTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
     softwareMetricsTable_->setSelectionMode(QAbstractItemView::SingleSelection);
     softwareMetricsTable_->setAlternatingRowColors(false);
+    softwareMetricsTable_->setWordWrap(true);
     softwareMetricsTable_->setShowGrid(true);
     softwareMetricsTable_->setGridStyle(Qt::SolidLine);
     softwareMetricsTable_->setFrameShape(QFrame::Box);
@@ -542,13 +543,13 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     softwareMetricsTable_->setLineWidth(1);
     softwareMetricsTable_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
     softwareMetricsTable_->verticalHeader()->hide();
-    softwareMetricsTable_->verticalHeader()->setDefaultSectionSize(32);
+    softwareMetricsTable_->verticalHeader()->setDefaultSectionSize(30);
     softwareMetricsTable_->horizontalHeader()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     softwareMetricsTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
     softwareMetricsTable_->horizontalHeader()->setStretchLastSection(true);
-    softwareMetricsTable_->setColumnWidth(0, 56);
-    softwareMetricsTable_->setColumnWidth(1, 210);
-    softwareMetricsTable_->setColumnWidth(2, 220);
+    softwareMetricsTable_->setColumnWidth(0, 48);
+    softwareMetricsTable_->setColumnWidth(1, 180);
+    softwareMetricsTable_->setColumnWidth(2, 180);
 
     violationDetails_ = new QPlainTextEdit(this);
     violationDetails_->setObjectName("violationDetails");
@@ -1639,12 +1640,14 @@ void MainWindow::populateResult() {
         QString largeDetail = tr("统计规模超过 1000 行的硬件描述语言模块数");
         if (!swMetrics.largeModules.empty()) {
             QStringList names;
-            for (const auto& m : swMetrics.largeModules) {
-                names << QStringLiteral("%1 (%2 行)")
+            for (std::size_t i = 0; i < swMetrics.largeModules.size(); ++i) {
+                const auto& m = swMetrics.largeModules[i];
+                names << QStringLiteral("%1. %2（%3 行）")
+                             .arg(i + 1)
                              .arg(QString::fromUtf8(m.name.c_str()),
                                   QLocale().toString(static_cast<qulonglong>(m.lineCount)));
             }
-            largeDetail = tr("超限模块：%1").arg(names.join(QStringLiteral("、")));
+            largeDetail = names.join(QStringLiteral("\n"));
         }
         addMetricRow(
             5, tr("规模大于 1000 行的模块数"),
@@ -1677,10 +1680,12 @@ void MainWindow::populateResult() {
             clkList.isEmpty()
                 ? tr("未在当前 HDL 源码中识别到显式时钟域")
                 : tr("已识别时钟域：%1").arg(clkList.join(QStringLiteral(", "))));
-        // 8. IP 核
+        // 8. IP 核（竖向逐条展示：名称 [类型 · 版本]）
         QStringList ipList;
-        for (const auto& ip : swMetrics.ipCores) {
-            ipList << QStringLiteral("%1 [%2 · %3]")
+        for (std::size_t i = 0; i < swMetrics.ipCores.size(); ++i) {
+            const auto& ip = swMetrics.ipCores[i];
+            ipList << QStringLiteral("%1. %2  [%3 · %4]")
+                          .arg(i + 1)
                           .arg(QString::fromUtf8(ip.name.c_str()),
                                QString::fromUtf8(ip.type.c_str()),
                                QString::fromUtf8(ip.version.c_str()));
@@ -1690,7 +1695,16 @@ void MainWindow::populateResult() {
             QStringLiteral("%1 个").arg(swMetrics.ipCores.size()),
             ipList.isEmpty()
                 ? tr("未检出外部/封装 IP 核（可在“分析配置”中配置黑盒 IP 名称）")
-                : tr("名称 [类型 · 版本]：%1").arg(ipList.join(QStringLiteral("；"))));
+                : ipList.join(QStringLiteral("\n")));
+
+        const QFontMetrics smFm(softwareMetricsTable_->font());
+        const int lineStep = std::max(18, smFm.lineSpacing() + 2);
+        for (int r = 0; r < softwareMetricsTable_->rowCount(); ++r) {
+            const auto* item = softwareMetricsTable_->item(r, 3);
+            const int lines = item ? (item->text().count(QLatin1Char('\n')) + 1) : 1;
+            const int rowH = (lines <= 1) ? 30 : (lines * lineStep + 14);
+            softwareMetricsTable_->setRowHeight(r, rowH);
+        }
     }
     sourceTitle_->setText(tr("源码预览"));
     int summaryOrder = 0;
@@ -2645,8 +2659,19 @@ void MainWindow::applyEditorFont(const QString& family, int pointSize) {
     QFont font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
     if (!codeFontFamily_.isEmpty()) {
         font.setFamily(codeFontFamily_);
+    } else {
+#ifdef _WIN32
+        const QStringList installed = QFontDatabase::families();
+        if (installed.contains(QStringLiteral("Cascadia Mono"), Qt::CaseInsensitive)) {
+            font.setFamily(QStringLiteral("Cascadia Mono"));
+        } else if (installed.contains(QStringLiteral("Consolas"), Qt::CaseInsensitive)) {
+            font.setFamily(QStringLiteral("Consolas"));
+        }
+#endif
     }
     font.setPointSize(codeFontSize_);
+    font.setStyleStrategy(QFont::PreferAntialias);
+    font.setHintingPreference(QFont::PreferVerticalHinting);
     if (sourceEditor_) {
         static_cast<SourceEditor*>(sourceEditor_)->setEditorFont(font);
     }

@@ -2,6 +2,8 @@
 #include <QApplication>
 #include <QCoreApplication>
 #include <QDir>
+#include <QFont>
+#include <QGuiApplication>
 #include <QIcon>
 #include <QLibraryInfo>
 #include <QLocale>
@@ -66,11 +68,19 @@ int main(int argc, char* argv[]) {
 #ifdef _WIN32
     installWindowsCrashHandlers();
 #endif
+    QGuiApplication::setHighDpiScaleFactorRoundingPolicy(
+        Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
     QApplication application(argc, argv);
 #ifdef _WIN32
     if (auto* fusion = QStyleFactory::create(QStringLiteral("Fusion"))) {
         application.setStyle(fusion);
     }
+    QFont uiFont(QStringLiteral("Microsoft YaHei UI"));
+    uiFont.setFamilies({QStringLiteral("Segoe UI"), QStringLiteral("Microsoft YaHei UI"), QStringLiteral("Microsoft YaHei")});
+    uiFont.setPointSizeF(9.5);
+    uiFont.setStyleStrategy(QFont::PreferAntialias);
+    uiFont.setHintingPreference(QFont::PreferVerticalHinting);
+    application.setFont(uiFont);
 #endif
     QLocale::setDefault(QLocale(QLocale::Chinese, QLocale::China));
     QTranslator qtTranslator;

@@ -34,6 +34,17 @@ inline void applyNativeWindowTheme(QWidget* widget, bool dark) {
     if (FAILED(setAttr(hwnd, kDwmwaUseImmersiveDarkMode, &useDark, sizeof(useDark)))) {
         setAttr(hwnd, kDwmwaUseImmersiveDarkModeLegacy, &useDark, sizeof(useDark));
     }
+    // Windows 11 22000+: seamlessly match native title bar & border to workbench palette.
+    // Silently ignored on Windows 10.
+    constexpr DWORD kDwmwaBorderColor = 34;
+    constexpr DWORD kDwmwaCaptionColor = 35;
+    constexpr DWORD kDwmwaTextColor = 36;
+    const COLORREF captionColor = dark ? RGB(0x13, 0x15, 0x1A) : RGB(0xF4, 0xF5, 0xF8);
+    const COLORREF textColor = dark ? RGB(0xF2, 0xF4, 0xF8) : RGB(0x1A, 0x1D, 0x24);
+    const COLORREF borderColor = dark ? RGB(0x2E, 0x33, 0x42) : RGB(0xCF, 0xD6, 0xE3);
+    setAttr(hwnd, kDwmwaCaptionColor, &captionColor, sizeof(captionColor));
+    setAttr(hwnd, kDwmwaTextColor, &textColor, sizeof(textColor));
+    setAttr(hwnd, kDwmwaBorderColor, &borderColor, sizeof(borderColor));
 #else
     static_cast<void>(widget);
     static_cast<void>(dark);

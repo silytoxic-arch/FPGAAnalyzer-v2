@@ -1114,13 +1114,22 @@ void writeHtml(const analysis::AnalysisResult& result, std::ostream& output) {
             smRow(7, "时钟域", std::to_string(sw.clockDomains.size()) + " 个", clkDesc);
         }
         {
-            std::string ipDesc;
-            for (std::size_t i = 0; i < sw.ipCores.size(); ++i) {
-                if (i) ipDesc += "；";
-                ipDesc += sw.ipCores[i].name + " [" + sw.ipCores[i].type + ", " + sw.ipCores[i].version + "]";
+            output << "<tr><td>8</td><td>IP 核</td><td><b>" << sw.ipCores.size() << " 个</b></td><td>";
+            if (sw.ipCores.empty()) {
+                output << "未检出外部/封装 IP 核";
+            } else {
+                for (std::size_t i = 0; i < sw.ipCores.size(); ++i) {
+                    if (i) output << "<br>";
+                    output << (i + 1) << ". ";
+                    htmlText(output, sw.ipCores[i].name);
+                    output << " [";
+                    htmlText(output, sw.ipCores[i].type);
+                    output << " · ";
+                    htmlText(output, sw.ipCores[i].version);
+                    output << "]";
+                }
             }
-            if (ipDesc.empty()) ipDesc = "未检出外部/封装 IP 核";
-            smRow(8, "IP 核", std::to_string(sw.ipCores.size()) + " 个", ipDesc);
+            output << "</td></tr>";
         }
         output << "</tbody></table></div>";
         if (!sw.ipCores.empty()) {

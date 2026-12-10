@@ -1,0 +1,27 @@
+{
+  "draft_file_sha256": {
+    "草稿/业务理解.json": "2da6bcd3fc170a5cca2e167281cbcab6771195b72de3ed4273d915731a3b5da9",
+    "草稿/业务理解.md": "5fdcfb62c879eab383a5955c0fec05022c7a744e41461ffd1f524e41bdb939a8",
+    "草稿/业务理解模型稿.json": "5fa829914a2e5ae6b5462663b86ee780a6c03284b6828e4963847ba9f060dfe8",
+    "草稿/业务理解模型稿模板.json": "356b465a36e758dee992c20ac04c77a505612d6c6c44c4869b420984c03f0ae3",
+    "草稿/业务理解证据.json": "e2a1b967df1b0aee4ad41f46fa5a7d773ed36f8784d5e1bf5c93c35ba3cd22be",
+    "草稿/业务理解证据.md": "da3d0763d894e332086c300a1e4099a7769b0599e22dd4be029ae194e84a9ad7",
+    "草稿/代码-前30页.md": "05cc8c302b779f8e5f5f827249924f742d156df99fd3dda2a62d75160f89c327",
+    "草稿/代码-后30页.md": "1062ca88b05c1090066ddb367c9fbb34f9156f5e055e4e89e6209b39f2da8d1c",
+    "草稿/代码提取清单.json": "afc3e8884615071c668e186fac4fd7b3c181138cb50fd6f7747e64962ec1183c",
+    "草稿/代码提取清单.md": "3cb8b0bd6627979cb1fbf8d380bea8300c1674f0f134fdecc7b5d99582751098",
+    "草稿/代码文件候选清单.md": "a2e1c99fed9407a8c441e52eebbf504930e737215fdb97b51c2bc67f58ae02b9",
+    "草稿/代码文件选择.json": "b3a132d45f1bced3853ff45c13e4de1ff93374489896bc58fb451121e4e9a40c",
+    "草稿/操作手册.md": "e2917f0cdf911936f8a4f4b9d15d48201586233b7a03e149d0d829b3c9f904d3",
+    "草稿/操作手册自检记录.json": "6acfdde638a47eea5d4db93cceab25d2e739c62cbda56cad9f3c0931614275cd",
+    "草稿/操作手册自检记录.md": "467340cc5184715e92a0d241a0d7286a0e23259d0fa5f55996f6adb94856f412",
+    "草稿/申请表信息.md": "6e22035dc6a5096b21ca78aee946236b7027cb64f4002244fb90d87b1c0460e8",
+    "草稿/申请表回答.json": "78aaf2199f925528ba8bb1c5733d9e5c2b39a596de89c57140c217f58712a6c3",
+    "草稿/申请表字段确认.json": "0a7df1b283e1adcdade7f2a7060dcfd87a1aa91f0c57fd1c576ffbd93e58bca9",
+    "截图方式确认.json": "b4b8f2f567a618f81e6a1f14a31b45008acef717c9c0a52bd1106d2147d9cd91"
+  },
+  "markdown_confirmed": true,
+  "confirmation_note": "移除操作手册末尾 STOP_FOR_USER 门禁块后重新生成正式 Word",
+  "confirmed_at": "2026-12-09T11:02:18+00:00",
+  "confirmed_content_sha256": "e3d0fbb4a98642af0a58ab160e7a6984b04b81cf8ce88076fe9ff09adbe8b580"
+}

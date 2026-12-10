@@ -673,8 +673,12 @@ void SourceEditor::paintGutter(QPaintEvent* event){
 
 QString studioStyleSheet(bool dark) {
     QString css=QStringLiteral(R"(
-        QWidget { color: @ink; font-size: 13px; }
+        QWidget { color: @ink; font-size: 13px; @uiFontDecl }
         QMainWindow, QWidget#workbench { background: @page; }
+        QMenuBar { background: @page; color: @ink; border-bottom: 1px solid @border; padding: 2px 6px; spacing: 2px; }
+        QMenuBar::item { background: transparent; padding: 5px 10px; border-radius: 6px; }
+        QMenuBar::item:selected { background: @navHover; color: @ink; }
+        QMenuBar::item:pressed { background: @selection; color: @accent; }
         QWidget#navigation { background: @sidebar; border-right: 1px solid @border; }
         QLabel#brandTitle { font-size: 15px; font-weight: 700; letter-spacing: -0.2px; }
         QLabel#caption { color: @secondary; font-size: 11px; }
@@ -780,6 +784,15 @@ QString studioStyleSheet(bool dark) {
         QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
     )");
     const QList<QPair<QString,QString>> colors={
+#ifdef _WIN32
+        {"@uiFontDecl", QStringLiteral("font-family: \"Segoe UI\", \"Microsoft YaHei UI\", \"Microsoft YaHei\", sans-serif;")},
+        {"@borderStrong",dark?"#4B536A":"#B0B9CA"},
+        {"@border",dark?"#353C4E":"#CFD6E3"},
+#else
+        {"@uiFontDecl", QString()},
+        {"@borderStrong",dark?"#434A5E":"#BFC6D4"},
+        {"@border",dark?"#2E3342":"#DDE1EA"},
+#endif
         {"@page",dark?"#13151A":"#F4F5F8"},
         {"@sidebar",dark?"#191C23":"#ECEEF3"},
         {"@surface",dark?"#1E212A":"#FFFFFF"},
@@ -788,8 +801,6 @@ QString studioStyleSheet(bool dark) {
         {"@ink",dark?"#F2F4F8":"#1A1D24"},
         {"@secondary",dark?"#97A0B3":"#5E6574"},
         {"@muted",dark?"#636B7E":"#9CA3B2"},
-        {"@borderStrong",dark?"#434A5E":"#BFC6D4"},
-        {"@border",dark?"#2E3342":"#DDE1EA"},
         {"@grid",dark?"#272C38":"#ECEFF5"},
         {"@scrollThumb",dark?"#3E4556":"#C8CDD9"},
         {"@accent",dark?"#4DA3FF":"#0071E3"},
